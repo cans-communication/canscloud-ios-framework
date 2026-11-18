@@ -898,7 +898,18 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
 }
 
 - (void)hangUp {
+  if (!theLinphoneCore) return;
+  // A paused call is never the current call, so with only a held call left (e.g. the
+  // added call failed and the first one stayed on hold) hang-up did nothing. Fall back
+  // to the first call, like the Android SDK's terminateCall (currentCall ?: calls[0]).
   LinphoneCall *call = linphone_core_get_current_call(theLinphoneCore);
+  if (!call) {
+    const bctbx_list_t *calls = linphone_core_get_calls(theLinphoneCore);
+    if (calls) call = (LinphoneCall *)calls->data;
+  }
+  NSLog(@"[AddCall] hangUp current=%d calls=%d",
+        linphone_core_get_current_call(theLinphoneCore) != NULL,
+        linphone_core_get_calls_nb(theLinphoneCore));
   if (call)
     linphone_call_terminate(call);
 }
@@ -1642,8 +1653,17 @@ static void linphone_iphone_call_state(LinphoneCore *lc, LinphoneCall *call,
       }
       allCalls = allCalls->next;
     }
-    if (hasOtherLiveCall) {
+    // An outgoing call added from the app (Add call) that fails or ends still has its own
+    // CallingScreen on top. JS pops that screen on CallEnd/Error, so suppressing it left the
+    // screen stuck on "Calling" with the first call on hold (2026-11-17). Android emits it.
+    // Released stays suppressed; incoming secondary calls (call waiting) keep the old rule.
+    BOOL isAddedOutgoingEnd = (state != LinphoneCallReleased &&
+                               linphone_call_get_dir(call) == LinphoneCallOutgoing);
+    if (hasOtherLiveCall && !isAddedOutgoingEnd) {
       return;
+    }
+    if (hasOtherLiveCall) {
+      NSLog(@"[AddCall] emitting %@ for an outgoing secondary call (other call still live)", stateStr);
     }
   }
 

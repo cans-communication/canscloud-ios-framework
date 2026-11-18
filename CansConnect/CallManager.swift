@@ -22,6 +22,7 @@ import linphonesw
 import UserNotifications
 import os
 import CallKit
+import UIKit
 import AVFoundation
 
 @objc class CallAppData: NSObject {
@@ -122,6 +123,8 @@ import AVFoundation
 
 	func requestTransaction(_ transaction: CXTransaction, action: String) {
 		callController.request(transaction) { error in
+			NSLog("[AddCall] CallKit transaction %@ actions=%ld error=%@", action,
+			      transaction.actions.count, String(describing: error))
 			if error != nil {
 //				Log.directLog(BCTBX_LOG_ERROR, text: "CallKit: Requested transaction \(action) failed because: \(error!)")
 			} else {
@@ -232,17 +235,38 @@ import AVFoundation
 		let sAddr = Address.getSwiftObject(cObject: addr)
 		if (CallManager.callKitEnabled() && !CallManager.instance().nextCallIsTransfer) {
 			let uuid = UUID()
-//			let name = FastAddressBook.displayName(for: addr) ?? "unknow"
-            let name = "unknow"
+			// The number the user dialled, shown by CallKit (Dynamic Island, call UI).
+			// Was the literal "unknow".
+			let name = sAddr.username ?? sAddr.asStringUriOnly()
 			let handle = CXHandle(type: .generic, value: sAddr.asStringUriOnly())
 			let startCallAction = CXStartCallAction(call: uuid, handle: handle)
-			let transaction = CXTransaction(action: startCallAction)
 
 			let callInfo = CallInfo.newOutgoingCallInfo(addr: sAddr, isSas: isSas, displayName: name)
             providerDelegate?.callInfos.updateValue(callInfo, forKey: uuid)
             providerDelegate?.uuids.updateValue(uuid, forKey: "")
 
-			setHeldOtherCalls(exceptCallid: "")
+			// Hold the other calls and start this one in ONE transaction. Sent as separate
+			// transactions (setHeldOtherCalls, then the start), iOS brought its own full-screen
+			// call UI over the app for about a second when a second call was added from the
+			// app (iPhone 14 Pro Max, 2026-11-17). Whether one transaction avoids that is what
+			// this change tests.
+			// [AddCall] TEST B (2026-11-17): option A (hold + start in one transaction) still
+			// brought up iOS's call UI. This build sends no CallKit hold at all: Linphone pauses
+			// the other calls itself, then only the start action goes to CallKit. If iOS's UI
+			// no longer shows, the hold action is what triggers it. CallKit then still sees the
+			// first call as not held, so this is a test build, not the fix.
+			let heldActions: [CXSetHeldCallAction] = []
+			if let lc = lc {
+				for other in lc.calls where other.state == .StreamsRunning || other.state == .Connected {
+					do { try other.pause() } catch {
+						NSLog("[AddCall] TEST B pause failed: %@", error.localizedDescription)
+					}
+				}
+			}
+			let transaction = CXTransaction(actions: heldActions + [startCallAction])
+			NSLog("[AddCall] CallManager.startCall name=%@ uuid=%@ holdActions=%ld linphoneCalls=%ld appState=%ld",
+			      name, uuid.uuidString, heldActions.count, lc?.calls.count ?? -1,
+			      UIApplication.shared.applicationState.rawValue)
 			requestTransaction(transaction, action: "startCall")
 		} else {
 			try? doCall(addr: sAddr, isSas: isSas)
@@ -383,6 +407,23 @@ import AVFoundation
 		let setHeldAction = CXSetHeldCallAction(call: uuid!, onHold: hold)
 		let transaction = CXTransaction(action: setHeldAction)
 		requestTransaction(transaction, action: "setHeld")
+	}
+
+	/// CXSetHeldCallAction for every live, not-yet-paused call except exceptCallid, for
+	/// calls CallKit knows about. Same selection as setHeldOtherCalls, but returned so
+	/// the caller can put them in the same transaction as another action.
+	func heldActionsForOtherCalls(exceptCallid: String) -> [CXSetHeldCallAction] {
+		guard let calls = CallManager.instance().lc?.calls else { return [] }
+		var actions: [CXSetHeldCallAction] = []
+		for call in calls {
+			let callid = call.callLog?.callId ?? ""
+			if (callid != exceptCallid && call.state != .Paused && call.state != .Pausing && call.state != .PausedByRemote) {
+				if let uuid = providerDelegate?.uuids[callid] {
+					actions.append(CXSetHeldCallAction(call: uuid, onHold: true))
+				}
+			}
+		}
+		return actions
 	}
 
 	@objc func setHeldOtherCalls(exceptCallid: String) {

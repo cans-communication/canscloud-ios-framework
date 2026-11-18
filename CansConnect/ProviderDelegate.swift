@@ -303,6 +303,8 @@ extension ProviderDelegate: CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
 		let uuid = action.callUUID
+		NSLog("[AddCall] provider perform CXSetHeldCallAction uuid=%@ onHold=%d appState=%ld",
+		      uuid.uuidString, action.isOnHold, UIApplication.shared.applicationState.rawValue)
 		let callId = callInfos[uuid]?.callId
 		let call = CallManager.instance().callByCallId(callId: callId)
 		action.fulfill()
@@ -328,6 +330,8 @@ extension ProviderDelegate: CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
 		let uuid = action.callUUID
+		NSLog("[AddCall] provider perform CXStartCallAction uuid=%@ appState=%ld",
+		      uuid.uuidString, UIApplication.shared.applicationState.rawValue)
 		let callInfo = callInfos[uuid]
 		let update = CXCallUpdate()
 		update.remoteHandle = action.handle

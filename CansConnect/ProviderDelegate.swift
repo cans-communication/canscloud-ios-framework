@@ -225,7 +225,11 @@ extension ProviderDelegate: CXProviderDelegate {
 
 		// Add call: end only the Linphone call and fail the action so CallKit's call (and audio) survive
 		// to be rebound to the live call. Not device-tested from lock screen / Dynamic Island.
-		if let endingCall = endingCall, let cid = callId,
+		// Only for a plain end: failing an action fails its whole transaction, so End & Accept
+		// (end + answer in one transaction) must go the normal way or the incoming call isn't answered.
+		let transaction = provider.pendingTransactions.first { $0.actions.contains(action) }
+		let isPlainEnd = (transaction?.actions.count ?? 1) == 1
+		if isPlainEnd, let endingCall = endingCall, let cid = callId,
 		   let lc = CallManager.instance().lc,
 		   lc.calls.contains(where: { other in
 			   let otherId = other.callLog?.callId ?? ""

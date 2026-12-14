@@ -28,6 +28,7 @@ import AVFoundation
 @objc class CallAppData: NSObject {
 	@objc var batteryWarningShown = false
 	@objc var videoRequested = false /*set when user has requested for video*/
+	@objc var isAddCall = false
 }
 
 /*
@@ -41,6 +42,7 @@ import AVFoundation
 	var lc: Core?
 	@objc public var speakerBeforePause : Bool = false
 	@objc var nextCallIsTransfer: Bool = false
+	private var placingAddCall = false
 	@objc var alreadyRegisteredForNotification: Bool = false
 	var referedFromCall: String?
 	var referedToCall: String?
@@ -233,11 +235,9 @@ import AVFoundation
         }
 
 		let sAddr = Address.getSwiftObject(cObject: addr)
-		// A ringing incoming call doesn't make this an add call.
-		let liveCalls = lc?.calls.filter { call in
-			CallManager.isLiveCall(call) && call.state != .IncomingReceived
-				&& call.state != .IncomingEarlyMedia && call.state != .PushIncomingReceived
-		} ?? []
+		// Add call only beside a connected call: a call still ringing or being placed (fast redial)
+		// doesn't make the new one an add call.
+		let liveCalls = lc?.calls.filter { CallManager.isConnectedCall($0) } ?? []
 		if !liveCalls.isEmpty && !CallManager.instance().nextCallIsTransfer {
 		// Add call: second call is Linphone-only; CallKit keeps just the first call as the audio/background
 		// umbrella and is rebound to the remaining call if that one ends (rebindCallKitCall).
@@ -251,9 +251,11 @@ import AVFoundation
 			NSLog("[AddCall] CallManager.startCall without CallKit name=%@ liveCalls=%ld appState=%ld",
 			      sAddr.username ?? "", liveCalls.count,
 			      UIApplication.shared.applicationState.rawValue)
+			placingAddCall = true
 			do { try doCall(addr: sAddr, isSas: isSas) } catch {
 				NSLog("[AddCall] add call doCall failed: %@", error.localizedDescription)
 			}
+			placingAddCall = false
 		} else if (CallManager.callKitEnabled() && !CallManager.instance().nextCallIsTransfer) {
 			let uuid = UUID()
 			// The number the user dialled, shown by CallKit (Dynamic Island, call UI).
@@ -278,6 +280,22 @@ import AVFoundation
 	/// A call that hasn't ended (End, Error and Released are over).
 	static func isLiveCall(_ call: Call) -> Bool {
 		return call.state != .End && call.state != .Error && call.state != .Released
+	}
+
+	/// A call that has been answered and is still up (talking, held or being re-negotiated).
+	static func isConnectedCall(_ call: Call) -> Bool {
+		switch call.state {
+		case .Connected, .StreamsRunning, .Pausing, .Paused, .PausedByRemote, .Resuming,
+		     .Updating, .UpdatedByRemote:
+			return true
+		default:
+			return false
+		}
+	}
+
+	/// A call startCall placed as an add call (no CallKit uuid of its own).
+	static func isAddCall(_ call: Call) -> Bool {
+		return CallManager.getAppData(sCall: call)?.isAddCall ?? false
 	}
 
 	/// Rebinds CallKit's call to the remaining live call (keeps audio/background); false if none, so it ends normally.
@@ -537,6 +555,9 @@ import AVFoundation
                 let appData = CallAppData()
                 CallManager.setAppData(sCall: call, appData: appData)
             }
+            if CallManager.instance().placingAddCall && call.dir == .Outgoing && cstate == .OutgoingInit {
+                CallManager.getAppData(sCall: call)?.isAddCall = true
+            }
 
             switch cstate {
                 case .IncomingReceived:
@@ -631,7 +652,8 @@ import AVFoundation
                      .OutgoingProgress,
                      .OutgoingRinging,
                      .OutgoingEarlyMedia:
-                    if (CallManager.callKitEnabled()) {
+                    // An add call has no CallKit uuid: uuids[""] (if any) belongs to another call, and it isn't a REFER target.
+                    if (CallManager.callKitEnabled() && !CallManager.isAddCall(call)) {
                         let uuid = CallManager.instance().providerDelegate.uuids[""]
                         if (uuid != nil) {
                             // callId may be nil at OutgoingInit (SIP Call-ID not assigned until
@@ -688,8 +710,8 @@ import AVFoundation
                             CallManager.instance().referedFromCall = nil
                             CallManager.instance().referedToCall = nil
                         }
-                        if uuid == nil {
-                            // the call not yet connected
+                        if uuid == nil && !CallManager.isAddCall(call) {
+                            // the call not yet connected (an add call never owns uuids[""])
                             uuid = CallManager.instance().providerDelegate.uuids[""]
                         }
                         if (uuid != nil) {

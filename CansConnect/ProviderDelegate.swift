@@ -215,6 +215,27 @@ extension ProviderDelegate: CXProviderDelegate {
     public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
 		let uuid = action.callUUID
 		let callId = callInfos[uuid]?.callId
+		// [AddCall] debug: logs CallKit/system call ends with the Linphone state, to spot ends of a Paused (add-call) call.
+		let endingCall = CallManager.instance().callByCallId(callId: callId)
+		NSLog("[AddCall] provider perform CXEndCallAction uuid=%@ callId=%@ linphoneState=%@ remote=%@ appState=%ld",
+		      uuid.uuidString, callId ?? "nil",
+		      endingCall.map { "\($0.state)" } ?? "nil",
+		      endingCall?.remoteAddress?.username ?? "nil",
+		      UIApplication.shared.applicationState.rawValue)
+
+		// Add call: end only the Linphone call and fail the action so CallKit's call (and audio) survive
+		// to be rebound to the live call. Not device-tested from lock screen / Dynamic Island.
+		if let endingCall = endingCall, let cid = callId,
+		   let lc = CallManager.instance().lc,
+		   lc.calls.contains(where: { other in
+			   let otherId = other.callLog?.callId ?? ""
+			   return otherId != cid && !otherId.isEmpty && CallManager.isLiveCall(other) && uuids[otherId] == nil
+		   }) {
+			NSLog("[AddCall] CXEndCallAction with an add call live: terminate callId=%@ only, keep the CallKit call", cid)
+			CallManager.instance().terminateCall(call: endingCall.getCobject)
+			action.fail()
+			return
+		}
 
 		// remove call infos first, otherwise CXEndCallAction will be called more than onece
 		if (callId != nil) {
@@ -315,6 +336,11 @@ extension ProviderDelegate: CXProviderDelegate {
 		do {
 			if (action.isOnHold) {
 				if (call!.params?.localConferenceMode ?? false) {
+					return
+				}
+				// Already paused by add call; skip re-pausing (would fail and clobber speakerBeforePause).
+				if (call!.state == .Paused || call!.state == .Pausing) {
+					NSLog("[AddCall] CXSetHeldCallAction: call already paused in Linphone, CallKit state only")
 					return
 				}
                 CallManager.instance().speakerBeforePause = CallManager.instance().isSpeakerEnabled()

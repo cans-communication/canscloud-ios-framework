@@ -22,7 +22,7 @@ import linphonesw
         self.cdrUsername = username
         self.cdrPassword = password
     }
-    
+
     public struct CdrHistoryApi: Decodable {
         public var cdrLists: [CdrList]
         public var totalPage: Int
@@ -43,7 +43,7 @@ import linphonesw
         public let extensionSource: String
         public let extensionDestination: String
         public let page: Int
-        
+
         public init(domain: String, extensionSource: String, extensionDestination: String, page: Int) {
             self.domain = domain
             self.extensionSource = extensionSource
@@ -51,7 +51,7 @@ import linphonesw
             self.page = page
         }
     }
-    
+
     public func fetchCdrHistory(request: CdrHistoryRequest, completion: @escaping (CdrHistoryApi?) -> Void) {
         guard !cdrUsername.isEmpty else {
             print("[CansBase] fetchCdrHistory: call configureCdr(username:password:) before fetching.")
@@ -67,15 +67,15 @@ import linphonesw
 
             let credentialData = "\(cdrUsername):\(cdrPassword)".data(using: .utf8)!
             let base64Credentials = credentialData.base64EncodedString(options: [])
-            
+
             var urlRequest = URLRequest(url: url)
             urlRequest.httpMethod = "GET"
             urlRequest.setValue("Basic \(base64Credentials)", forHTTPHeaderField: "Authorization")
             urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            
+
             let configuration = URLSessionConfiguration.default
             let session = URLSession(configuration: configuration)
-            
+
             let task = session.dataTask(with: urlRequest, completionHandler: { (data, response, error) in
                 guard let data = data, error == nil else {
                     print(error?.localizedDescription ?? "No data")
@@ -99,11 +99,11 @@ import linphonesw
             completion(nil)
         }
       }
-    
+
     @objc public func startCall(addr: OpaquePointer?, isSas: Bool) {
         CallManager.instance().startCall(addr: addr, isSas: isSas)
     }
-    
+
     @objc public func terminateCall(call: OpaquePointer?) {
         CallManager.instance().terminateCall(call: call)
     }
@@ -137,6 +137,11 @@ import linphonesw
     @objc public static func terminateCallsWithoutCallKitRegistration() {
         guard let lc = CallManager.instance().lc else { return }
         let trackedUUIDs = CallManager.instance().providerDelegate?.uuids ?? [:]
+        // Added calls have no CallKit call; the live one covers audio/background for all, so nothing's orphaned.
+        if hasLiveCallKitCall(lc: lc, trackedUUIDs: trackedUUIDs) {
+            NSLog("[AddCall] terminateCallsWithoutCallKitRegistration: a CallKit call is live, keeping added calls")
+            return
+        }
         for call in lc.calls {
             let callId = call.callLog?.callId ?? ""
             guard trackedUUIDs[callId] == nil else { continue }
@@ -153,9 +158,17 @@ import linphonesw
     @objc public static func hasActiveCallWithoutCallKitRegistration() -> Bool {
         guard let lc = CallManager.instance().lc else { return false }
         let trackedUUIDs = CallManager.instance().providerDelegate?.uuids ?? [:]
+        if hasLiveCallKitCall(lc: lc, trackedUUIDs: trackedUUIDs) { return false }
         return lc.calls.contains { trackedUUIDs[$0.callLog?.callId ?? ""] == nil }
     }
-    
+
+    private static func hasLiveCallKitCall(lc: Core, trackedUUIDs: [String: UUID]) -> Bool {
+        return lc.calls.contains { call in
+            let callId = call.callLog?.callId ?? ""
+            return !callId.isEmpty && trackedUUIDs[callId] != nil && CallManager.isLiveCall(call)
+        }
+    }
+
     @objc public func acceptCall(call: OpaquePointer?, hasVideo:Bool) {
         CallManager.instance().acceptCall(call: call, hasVideo: hasVideo)
     }
@@ -218,7 +231,7 @@ import linphonesw
         NSLog("[CansBase] requestAnswerCurrentCallViaCallKit: CXAnswerCallAction requested for uuid=%@", uuid.uuidString)
         return true
     }
-    
+
     public func configureSwift() {
         // 🛑 temporary fix Bypass Problem App Group from Apple Developer
         /*
@@ -247,7 +260,7 @@ import linphonesw
         */
         print("[CansBase] configureSwift bypassed due to App Group limitations.")
     }
-    
+
     @objc public func setCore(core: OpaquePointer) {
         CallManager.instance().setCore(core: core)
         CoreManager.instance().setCore(core: core)
@@ -316,10 +329,10 @@ import linphonesw
             userInfo: ["callId": callId]
         )
     }
-    
+
     @objc public func configure() {
     }
-    
+
     @objc public func registerWithObjC() {
     }
 }

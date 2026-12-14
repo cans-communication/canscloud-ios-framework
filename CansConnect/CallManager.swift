@@ -233,7 +233,28 @@ import AVFoundation
         }
 
 		let sAddr = Address.getSwiftObject(cObject: addr)
-		if (CallManager.callKitEnabled() && !CallManager.instance().nextCallIsTransfer) {
+		// A ringing incoming call doesn't make this an add call.
+		let liveCalls = lc?.calls.filter { call in
+			CallManager.isLiveCall(call) && call.state != .IncomingReceived
+				&& call.state != .IncomingEarlyMedia && call.state != .PushIncomingReceived
+		} ?? []
+		if !liveCalls.isEmpty && !CallManager.instance().nextCallIsTransfer {
+		// Add call: second call is Linphone-only; CallKit keeps just the first call as the audio/background
+		// umbrella and is rebound to the remaining call if that one ends (rebindCallKitCall).
+		// Not via CallKit: holding shows iOS's full-screen UI, and without hold CallKit ends the first call.
+			for other in liveCalls where other.state == .StreamsRunning || other.state == .Connected {
+				speakerBeforePause = isSpeakerEnabled()
+				do { try other.pause() } catch {
+					NSLog("[AddCall] pause before add call failed: %@", error.localizedDescription)
+				}
+			}
+			NSLog("[AddCall] CallManager.startCall without CallKit name=%@ liveCalls=%ld appState=%ld",
+			      sAddr.username ?? "", liveCalls.count,
+			      UIApplication.shared.applicationState.rawValue)
+			do { try doCall(addr: sAddr, isSas: isSas) } catch {
+				NSLog("[AddCall] add call doCall failed: %@", error.localizedDescription)
+			}
+		} else if (CallManager.callKitEnabled() && !CallManager.instance().nextCallIsTransfer) {
 			let uuid = UUID()
 			// The number the user dialled, shown by CallKit (Dynamic Island, call UI).
 			// Was the literal "unknow".
@@ -245,32 +266,40 @@ import AVFoundation
             providerDelegate?.callInfos.updateValue(callInfo, forKey: uuid)
             providerDelegate?.uuids.updateValue(uuid, forKey: "")
 
-			// Hold the other calls and start this one in ONE transaction. Sent as separate
-			// transactions (setHeldOtherCalls, then the start), iOS brought its own full-screen
-			// call UI over the app for about a second when a second call was added from the
-			// app (iPhone 14 Pro Max, 2026-11-17). Whether one transaction avoids that is what
-			// this change tests.
-			// [AddCall] TEST B (2026-11-17): option A (hold + start in one transaction) still
-			// brought up iOS's call UI. This build sends no CallKit hold at all: Linphone pauses
-			// the other calls itself, then only the start action goes to CallKit. If iOS's UI
-			// no longer shows, the hold action is what triggers it. CallKit then still sees the
-			// first call as not held, so this is a test build, not the fix.
-			let heldActions: [CXSetHeldCallAction] = []
-			if let lc = lc {
-				for other in lc.calls where other.state == .StreamsRunning || other.state == .Connected {
-					do { try other.pause() } catch {
-						NSLog("[AddCall] TEST B pause failed: %@", error.localizedDescription)
-					}
-				}
-			}
-			let transaction = CXTransaction(actions: heldActions + [startCallAction])
-			NSLog("[AddCall] CallManager.startCall name=%@ uuid=%@ holdActions=%ld linphoneCalls=%ld appState=%ld",
-			      name, uuid.uuidString, heldActions.count, lc?.calls.count ?? -1,
+			NSLog("[AddCall] CallManager.startCall name=%@ uuid=%@ linphoneCalls=%ld appState=%ld",
+			      name, uuid.uuidString, lc?.calls.count ?? -1,
 			      UIApplication.shared.applicationState.rawValue)
-			requestTransaction(transaction, action: "startCall")
+			requestTransaction(CXTransaction(action: startCallAction), action: "startCall")
 		} else {
 			try? doCall(addr: sAddr, isSas: isSas)
 		}
+	}
+
+	/// A call that hasn't ended (End, Error and Released are over).
+	static func isLiveCall(_ call: Call) -> Bool {
+		return call.state != .End && call.state != .Error && call.state != .Released
+	}
+
+	/// Rebinds CallKit's call to the remaining live call (keeps audio/background); false if none, so it ends normally.
+	func rebindCallKitCall(uuid: UUID, endedCallId: String) -> Bool {
+		guard let providerDelegate = providerDelegate, let lc = lc,
+		      providerDelegate.uuids[endedCallId] == uuid else { return false }
+		guard let target = lc.calls.first(where: { call in
+			let cid = call.callLog?.callId ?? ""
+			return cid != endedCallId && !cid.isEmpty && CallManager.isLiveCall(call)
+				&& providerDelegate.uuids[cid] == nil
+		}), let targetCallId = target.callLog?.callId else { return false }
+		guard let callInfo = providerDelegate.callInfos[uuid] else { return false }
+		callInfo.callId = targetCallId
+		providerDelegate.callInfos.updateValue(callInfo, forKey: uuid)
+		providerDelegate.uuids.removeValue(forKey: endedCallId)
+		providerDelegate.uuids.updateValue(uuid, forKey: targetCallId)
+		let remote = target.remoteAddress
+		let name = remote?.username ?? remote?.asStringUriOnly() ?? ""
+		providerDelegate.updateCall(uuid: uuid, handle: remote?.asStringUriOnly() ?? name, displayName: name)
+		NSLog("[AddCall] CallKit call %@ moved from ended callId=%@ to callId=%@ remote=%@",
+		      uuid.uuidString, endedCallId, targetCallId, name)
+		return true
 	}
 
 	func doCall(addr: Address, isSas: Bool) throws {
@@ -412,20 +441,6 @@ import AVFoundation
 	/// CXSetHeldCallAction for every live, not-yet-paused call except exceptCallid, for
 	/// calls CallKit knows about. Same selection as setHeldOtherCalls, but returned so
 	/// the caller can put them in the same transaction as another action.
-	func heldActionsForOtherCalls(exceptCallid: String) -> [CXSetHeldCallAction] {
-		guard let calls = CallManager.instance().lc?.calls else { return [] }
-		var actions: [CXSetHeldCallAction] = []
-		for call in calls {
-			let callid = call.callLog?.callId ?? ""
-			if (callid != exceptCallid && call.state != .Paused && call.state != .Pausing && call.state != .PausedByRemote) {
-				if let uuid = providerDelegate?.uuids[callid] {
-					actions.append(CXSetHeldCallAction(call: uuid, onHold: true))
-				}
-			}
-		}
-		return actions
-	}
-
 	@objc func setHeldOtherCalls(exceptCallid: String) {
 		for call in CallManager.instance().lc!.calls {
 			if (call.callLog?.callId != exceptCallid && call.state != .Paused && call.state != .Pausing && call.state != .PausedByRemote) {
@@ -687,6 +702,12 @@ import AVFoundation
                                 CallManager.instance().providerDelegate.uuids.removeValue(forKey: callId!)
                                 CallManager.instance().providerDelegate.uuids.updateValue(uuid!, forKey: callInfo!.callId)
                                 CallManager.instance().referedToCall = nil
+                                break
+                            }
+
+                            // Add call: the second call has no CallKit call. Keep CallKit's call
+                            // for the call that's left; ending it would drop the audio session.
+                            if CallManager.instance().rebindCallKitCall(uuid: uuid!, endedCallId: callId!) {
                                 break
                             }
 

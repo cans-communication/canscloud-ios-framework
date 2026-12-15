@@ -138,10 +138,7 @@ import linphonesw
         guard let lc = CallManager.instance().lc else { return }
         let trackedUUIDs = CallManager.instance().providerDelegate?.uuids ?? [:]
         // Added calls have no CallKit call; the live one covers audio/background for all, so nothing's orphaned.
-        if hasLiveCallKitCall(lc: lc, trackedUUIDs: trackedUUIDs) {
-            NSLog("[AddCall] terminateCallsWithoutCallKitRegistration: a CallKit call is live, keeping added calls")
-            return
-        }
+        if hasLiveCallKitCall(lc: lc, trackedUUIDs: trackedUUIDs) { return }
         for call in lc.calls {
             let callId = call.callLog?.callId ?? ""
             guard trackedUUIDs[callId] == nil else { continue }

@@ -215,13 +215,7 @@ extension ProviderDelegate: CXProviderDelegate {
     public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
 		let uuid = action.callUUID
 		let callId = callInfos[uuid]?.callId
-		// [AddCall] debug: logs CallKit/system call ends with the Linphone state, to spot ends of a Paused (add-call) call.
 		let endingCall = CallManager.instance().callByCallId(callId: callId)
-		NSLog("[AddCall] provider perform CXEndCallAction uuid=%@ callId=%@ linphoneState=%@ remote=%@ appState=%ld",
-		      uuid.uuidString, callId ?? "nil",
-		      endingCall.map { "\($0.state)" } ?? "nil",
-		      endingCall?.remoteAddress?.username ?? "nil",
-		      UIApplication.shared.applicationState.rawValue)
 
 		// Add call: end only the Linphone call and fail the action so CallKit's call (and audio) survive
 		// to be rebound to the live call. Not device-tested from lock screen / Dynamic Island.
@@ -236,7 +230,6 @@ extension ProviderDelegate: CXProviderDelegate {
 			   return otherId != cid && !otherId.isEmpty && CallManager.isLiveCall(other)
 				   && CallManager.isAddCall(other) && uuids[otherId] == nil
 		   }) {
-			NSLog("[AddCall] CXEndCallAction with an add call live: terminate callId=%@ only, keep the CallKit call", cid)
 			CallManager.instance().terminateCall(call: endingCall.getCobject)
 			action.fail()
 			return
@@ -329,8 +322,6 @@ extension ProviderDelegate: CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
 		let uuid = action.callUUID
-		NSLog("[AddCall] provider perform CXSetHeldCallAction uuid=%@ onHold=%d appState=%ld",
-		      uuid.uuidString, action.isOnHold, UIApplication.shared.applicationState.rawValue)
 		let callId = callInfos[uuid]?.callId
 		let call = CallManager.instance().callByCallId(callId: callId)
 		action.fulfill()
@@ -344,10 +335,7 @@ extension ProviderDelegate: CXProviderDelegate {
 					return
 				}
 				// Already paused by add call; skip re-pausing (would fail and clobber speakerBeforePause).
-				if (call!.state == .Paused || call!.state == .Pausing) {
-					NSLog("[AddCall] CXSetHeldCallAction: call already paused in Linphone, CallKit state only")
-					return
-				}
+				if (call!.state == .Paused || call!.state == .Pausing) { return }
                 CallManager.instance().speakerBeforePause = CallManager.instance().isSpeakerEnabled()
 				try call!.pause()
 			} else {
@@ -361,8 +349,6 @@ extension ProviderDelegate: CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
 		let uuid = action.callUUID
-		NSLog("[AddCall] provider perform CXStartCallAction uuid=%@ appState=%ld",
-		      uuid.uuidString, UIApplication.shared.applicationState.rawValue)
 		let callInfo = callInfos[uuid]
 		let update = CXCallUpdate()
 		update.remoteHandle = action.handle

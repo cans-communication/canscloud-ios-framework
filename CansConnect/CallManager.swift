@@ -127,8 +127,6 @@ import AVFoundation
 
 	func requestTransaction(_ transaction: CXTransaction, action: String) {
 		callController.request(transaction) { error in
-			NSLog("[AddCall] CallKit transaction %@ actions=%ld error=%@", action,
-			      transaction.actions.count, String(describing: error))
 			if error != nil {
 //				Log.directLog(BCTBX_LOG_ERROR, text: "CallKit: Requested transaction \(action) failed because: \(error!)")
 			} else {
@@ -252,9 +250,6 @@ import AVFoundation
 					NSLog("[AddCall] pause before add call failed: %@", error.localizedDescription)
 				}
 			}
-			NSLog("[AddCall] CallManager.startCall without CallKit name=%@ liveCalls=%ld appState=%ld",
-			      sAddr.username ?? "", liveCalls.count,
-			      UIApplication.shared.applicationState.rawValue)
 			placingAddCall = true
 			do { try doCall(addr: sAddr, isSas: isSas) } catch {
 				NSLog("[AddCall] add call doCall failed: %@", error.localizedDescription)
@@ -277,9 +272,6 @@ import AVFoundation
             providerDelegate?.callInfos.updateValue(callInfo, forKey: uuid)
             providerDelegate?.uuids.updateValue(uuid, forKey: "")
 
-			NSLog("[AddCall] CallManager.startCall name=%@ uuid=%@ linphoneCalls=%ld appState=%ld",
-			      name, uuid.uuidString, lc?.calls.count ?? -1,
-			      UIApplication.shared.applicationState.rawValue)
 			requestTransaction(CXTransaction(action: startCallAction), action: "startCall")
 		} else {
 			try? doCall(addr: sAddr, isSas: isSas)
@@ -341,8 +333,6 @@ import AVFoundation
 		let remote = target.remoteAddress
 		let name = remote?.username ?? remote?.asStringUriOnly() ?? ""
 		providerDelegate.updateCall(uuid: uuid, handle: remote?.asStringUriOnly() ?? name, displayName: name)
-		NSLog("[AddCall] CallKit call %@ moved from ended callId=%@ to callId=%@ remote=%@",
-		      uuid.uuidString, endedCallId, targetCallId, name)
 		return true
 	}
 
@@ -482,9 +472,8 @@ import AVFoundation
 		requestTransaction(transaction, action: "setHeld")
 	}
 
-	/// CXSetHeldCallAction for every live, not-yet-paused call except exceptCallid, for
-	/// calls CallKit knows about. Same selection as setHeldOtherCalls, but returned so
-	/// the caller can put them in the same transaction as another action.
+	/// Holds every call except exceptCallid that isn't already paused, through setHeld
+	/// (one CXSetHeldCallAction each). Add call doesn't use this: it pauses in Linphone.
 	@objc func setHeldOtherCalls(exceptCallid: String) {
 		for call in CallManager.instance().lc!.calls {
 			if (call.callLog?.callId != exceptCallid && call.state != .Paused && call.state != .Pausing && call.state != .PausedByRemote) {

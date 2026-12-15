@@ -43,6 +43,8 @@ import AVFoundation
 	@objc public var speakerBeforePause : Bool = false
 	@objc var nextCallIsTransfer: Bool = false
 	private var placingAddCall = false
+	/// callIds paused for an add call that failed to start; resumed once they reach Paused.
+	private var resumeWhenPaused = Set<String>()
 	@objc var alreadyRegisteredForNotification: Bool = false
 	var referedFromCall: String?
 	var referedToCall: String?
@@ -242,9 +244,11 @@ import AVFoundation
 		// Add call: second call is Linphone-only; CallKit keeps just the first call as the audio/background
 		// umbrella and is rebound to the remaining call if that one ends (rebindCallKitCall).
 		// Not via CallKit: holding shows iOS's full-screen UI, and without hold CallKit ends the first call.
+			let callsBefore = lc?.callsNb ?? 0
+			var pausedForAdd: [Call] = []
 			for other in liveCalls where other.state == .StreamsRunning || other.state == .Connected {
 				speakerBeforePause = isSpeakerEnabled()
-				do { try other.pause() } catch {
+				do { try other.pause(); pausedForAdd.append(other) } catch {
 					NSLog("[AddCall] pause before add call failed: %@", error.localizedDescription)
 				}
 			}
@@ -256,6 +260,11 @@ import AVFoundation
 				NSLog("[AddCall] add call doCall failed: %@", error.localizedDescription)
 			}
 			placingAddCall = false
+			// No new call (doCall threw or the invite returned nil): nothing will emit CallEnd/Error,
+			// so undo the hold ourselves. The StreamsRunning handler restores speakerBeforePause.
+			if (lc?.callsNb ?? 0) <= callsBefore {
+				resumeCallsPausedForFailedAddCall(pausedForAdd)
+			}
 		} else if (CallManager.callKitEnabled() && !CallManager.instance().nextCallIsTransfer) {
 			let uuid = UUID()
 			// The number the user dialled, shown by CallKit (Dynamic Island, call UI).
@@ -274,6 +283,22 @@ import AVFoundation
 			requestTransaction(CXTransaction(action: startCallAction), action: "startCall")
 		} else {
 			try? doCall(addr: sAddr, isSas: isSas)
+		}
+	}
+
+	/// Resumes calls paused for an add call that was never created. A call still Pausing can't be
+	/// resumed yet (Linphone refuses), so it's resumed when it reaches Paused (onCallStateChanged).
+	private func resumeCallsPausedForFailedAddCall(_ calls: [Call]) {
+		for call in calls {
+			let cid = call.callLog?.callId ?? ""
+			NSLog("[AddCall] add call not created, resuming callId=%@ state=%@", cid, "\(call.state)")
+			if call.state == .Paused {
+				do { try call.resume() } catch {
+					NSLog("[AddCall] resume after failed add call failed: %@", error.localizedDescription)
+				}
+			} else if call.state == .Pausing && !cid.isEmpty {
+				resumeWhenPaused.insert(cid)
+			}
 		}
 	}
 
@@ -304,8 +329,9 @@ import AVFoundation
 		      providerDelegate.uuids[endedCallId] == uuid else { return false }
 		guard let target = lc.calls.first(where: { call in
 			let cid = call.callLog?.callId ?? ""
+			// Only an add call: a uuid-less incoming call (ringing, or answered outside CallKit) isn't one.
 			return cid != endedCallId && !cid.isEmpty && CallManager.isLiveCall(call)
-				&& providerDelegate.uuids[cid] == nil
+				&& CallManager.isAddCall(call) && providerDelegate.uuids[cid] == nil
 		}), let targetCallId = target.callLog?.callId else { return false }
 		guard let callInfo = providerDelegate.callInfos[uuid] else { return false }
 		callInfo.callId = targetCallId
@@ -557,6 +583,16 @@ import AVFoundation
             }
             if CallManager.instance().placingAddCall && call.dir == .Outgoing && cstate == .OutgoingInit {
                 CallManager.getAppData(sCall: call)?.isAddCall = true
+            }
+            if let cid = callId, !resumeWhenPaused.isEmpty {
+                if cstate == .Paused, resumeWhenPaused.remove(cid) != nil {
+                    NSLog("[AddCall] callId=%@ reached Paused after a failed add call, resuming", cid)
+                    do { try call.resume() } catch {
+                        NSLog("[AddCall] deferred resume failed: %@", error.localizedDescription)
+                    }
+                } else if !CallManager.isLiveCall(call) {
+                    resumeWhenPaused.remove(cid)
+                }
             }
 
             switch cstate {

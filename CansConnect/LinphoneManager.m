@@ -901,9 +901,10 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   if (!theLinphoneCore) return;
   // A paused call is never the current call, so with only a held call left (e.g. the
   // added call failed and the first one stayed on hold) hang-up did nothing. Fall back
-  // to the first call, like the Android SDK's terminateCall (currentCall ?: calls[0]).
+  // to the call that's left. Only when it's the sole call: with two calls and no current one,
+  // calls[0] may not be the call on screen.
   LinphoneCall *call = linphone_core_get_current_call(theLinphoneCore);
-  if (!call) {
+  if (!call && linphone_core_get_calls_nb(theLinphoneCore) == 1) {
     const bctbx_list_t *calls = linphone_core_get_calls(theLinphoneCore);
     if (calls) call = (LinphoneCall *)calls->data;
   }

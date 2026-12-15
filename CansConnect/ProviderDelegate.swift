@@ -233,7 +233,8 @@ extension ProviderDelegate: CXProviderDelegate {
 		   let lc = CallManager.instance().lc,
 		   lc.calls.contains(where: { other in
 			   let otherId = other.callLog?.callId ?? ""
-			   return otherId != cid && !otherId.isEmpty && CallManager.isLiveCall(other) && uuids[otherId] == nil
+			   return otherId != cid && !otherId.isEmpty && CallManager.isLiveCall(other)
+				   && CallManager.isAddCall(other) && uuids[otherId] == nil
 		   }) {
 			NSLog("[AddCall] CXEndCallAction with an add call live: terminate callId=%@ only, keep the CallKit call", cid)
 			CallManager.instance().terminateCall(call: endingCall.getCobject)

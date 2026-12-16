@@ -62,6 +62,13 @@ static NSString *_Nullable CANSJSONObjectText(id _Nullable text) {
                 forKey:[kCANSSignInAddressKeyPrefix stringByAppendingString:identityAddress]];
 }
 
+- (NSString *)signInAddressForIdentityAddress:(NSString *)identityAddress {
+  if (identityAddress.length == 0) return nil;
+  id recorded =
+      [_defaults objectForKey:[kCANSSignInAddressKeyPrefix stringByAppendingString:identityAddress]];
+  return [recorded isKindOfClass:[NSString class]] && [recorded length] > 0 ? recorded : nil;
+}
+
 - (void)removeSignInDataForIdentityAddress:(NSString *)identityAddress {
   if (identityAddress.length == 0) return;
   NSString *signInKey = [kCANSSignInAddressKeyPrefix stringByAppendingString:identityAddress];

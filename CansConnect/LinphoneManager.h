@@ -24,6 +24,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// userInfo: `state` (NSNumber), `reason` (NSNumber), `message`, and `identity` (`username@domain`,
+/// no port) when the callback named the account.
 extern NSString *const kLinphoneRegistrationUpdate;
 extern NSString *const kLinphoneCallStateUpdate;
 extern NSString *const kLinphoneAudioDeviceUpdate;
@@ -210,7 +212,12 @@ extern NSString *const kCansCustomRegistrationEvent;
 - (int)getAVPF;
 - (int)getAvpfRrInterval;
 - (NSString *)getTransport;
-- (BOOL)checkSessionCansLogin;
+/// Same rules as Android `CansCenter.checkSessionCansLogin`: checks the default account (or the first one)
+/// against `GET {apiURL}api/v3/{domainId}/sip-credentials`. Completion runs on the main queue with
+/// `VALID`, `EXPIRED` (no stored token, or HTTP 401/403) or `NO_SESSION` (no account / no identity).
+/// A network error or any other status is `VALID`, so a flaky network never signs anyone out.
+/// The host gates on its own login type first (iOS keeps it in the host, not here).
+- (void)checkSessionCansLoginWithCompletion:(void (^)(NSString *status))completion;
 
 @end
 

@@ -409,12 +409,21 @@ static const float kVideoDeadBandwidthKbps = 1.0f;
           errorMessage);
   }
 
-  NSDictionary *dict = @{
+  NSMutableDictionary *dict = [@{
     @"state" : @(state),
     @"reason" : @(reason),
     @"message" : errorMessage
         ?: (cmessage ? [NSString stringWithUTF8String:cmessage] : @"")
-  };
+  } mutableCopy];
+
+  // `username@domain` of the account this state belongs to (no port), so the host can tell
+  // which account finished unregistering. Absent when cfg is NULL.
+  const LinphoneAddress *identityAddr = cfg ? linphone_proxy_config_get_identity_address(cfg) : NULL;
+  const char *identityUser = identityAddr ? linphone_address_get_username(identityAddr) : NULL;
+  const char *identityDomain = identityAddr ? linphone_address_get_domain(identityAddr) : NULL;
+  if (identityUser && identityDomain && identityUser[0] != '\0' && identityDomain[0] != '\0') {
+    dict[@"identity"] = [NSString stringWithFormat:@"%s@%s", identityUser, identityDomain];
+  }
 
   [NSNotificationCenter.defaultCenter
       postNotificationName:kLinphoneRegistrationUpdate
@@ -4075,8 +4084,75 @@ static void linphone_iphone_info_received(LinphoneCore *lc, LinphoneCall *call, 
     return @"udp";
 }
 
-- (BOOL)checkSessionCansLogin {
-    return NO;
+static NSString *const kCANSSessionValid = @"VALID";
+static NSString *const kCANSSessionExpired = @"EXPIRED";
+static NSString *const kCANSSessionNone = @"NO_SESSION";
+
+- (void)checkSessionCansLoginWithCompletion:(void (^)(NSString *status))completion {
+  void (^finish)(NSString *) = ^(NSString *status) {
+    NSLog(@"[CansConnect] checkSessionCansLogin: %@", status);
+    if (!completion) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ completion(status); });
+  };
+
+  // Linphone objects are read on the main queue only.
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (!theLinphoneCore) { finish(kCANSSessionNone); return; }
+    const bctbx_list_t *accounts = linphone_core_get_account_list(theLinphoneCore);
+    if (!accounts) { finish(kCANSSessionNone); return; }
+
+    LinphoneAccount *account = linphone_core_get_default_account(theLinphoneCore);
+    if (!account) account = (LinphoneAccount *)accounts->data;
+    const LinphoneAccountParams *params = account ? linphone_account_get_params(account) : NULL;
+    const LinphoneAddress *identity = params ? linphone_account_params_get_identity_address(params) : NULL;
+    const char *u = identity ? linphone_address_get_username(identity) : NULL;
+    const char *d = identity ? linphone_address_get_domain(identity) : NULL;
+    if (!u || !d || strlen(u) == 0 || strlen(d) == 0) { finish(kCANSSessionNone); return; }
+
+    NSString *username = [NSString stringWithUTF8String:u];
+    NSString *identityAddress = [NSString stringWithFormat:@"%@@%@", username, [NSString stringWithUTF8String:d]];
+
+    // The token is stored under the sign-in address, which can differ from the identity (see
+    // CANSSignInUserStore). Then the identity itself, then the server domain, like Android.
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    NSString *signInAddress = [[[CANSSignInUserStore alloc] initWithDefaults:[NSUserDefaults standardUserDefaults]]
+        signInAddressForIdentityAddress:identityAddress];
+    if (signInAddress) [keys addObject:signInAddress];
+    [keys addObject:identityAddress];
+    const LinphoneAddress *server = linphone_account_params_get_server_address(params);
+    const char *sd = server ? linphone_address_get_domain(server) : NULL;
+    if (sd && strlen(sd) > 0) {
+      [keys addObject:[NSString stringWithFormat:@"%@@%@", username, [NSString stringWithUTF8String:sd]]];
+    }
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *token = nil;
+    NSString *domainId = nil;
+    for (NSString *key in keys) {
+      token = [defaults stringForKey:[NSString stringWithFormat:@"com.canscloud.accessToken.%@", key]];
+      domainId = [defaults stringForKey:[NSString stringWithFormat:@"com.canscloud.domainUUID.%@", key]];
+      if (token.length > 0) break;
+    }
+    if (token.length == 0 || domainId.length == 0) { finish(kCANSSessionExpired); return; }
+
+    NSString *apiURL = [defaults stringForKey:kCANSApiLoginURL] ?: @"";
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@api/v3/%@/sip-credentials", apiURL, domainId]];
+    if (apiURL.length == 0 || !url) { finish(kCANSSessionValid); return; }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"GET";
+    req.timeoutInterval = 15;
+    [req setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
+    [[NSURLSession.sharedSession dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+          if (error || ![response isKindOfClass:[NSHTTPURLResponse class]]) {
+            finish(kCANSSessionValid);
+            return;
+          }
+          NSInteger code = ((NSHTTPURLResponse *)response).statusCode;
+          finish(code == 401 || code == 403 ? kCANSSessionExpired : kCANSSessionValid);
+        }] resume];
+  });
 }
 
 // PATCH {apiURL}api/v3/{domainId}/user/{userId}/password-set

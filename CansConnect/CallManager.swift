@@ -22,11 +22,13 @@ import linphonesw
 import UserNotifications
 import os
 import CallKit
+import UIKit
 import AVFoundation
 
 @objc class CallAppData: NSObject {
 	@objc var batteryWarningShown = false
 	@objc var videoRequested = false /*set when user has requested for video*/
+	@objc var isAddCall = false
 }
 
 /*
@@ -40,6 +42,9 @@ import AVFoundation
 	var lc: Core?
 	@objc public var speakerBeforePause : Bool = false
 	@objc var nextCallIsTransfer: Bool = false
+	private var placingAddCall = false
+	/// callIds paused for an add call that failed to start; resumed once they reach Paused.
+	private var resumeWhenPaused = Set<String>()
 	@objc var alreadyRegisteredForNotification: Bool = false
 	var referedFromCall: String?
 	var referedToCall: String?
@@ -230,23 +235,105 @@ import AVFoundation
         }
 
 		let sAddr = Address.getSwiftObject(cObject: addr)
-		if (CallManager.callKitEnabled() && !CallManager.instance().nextCallIsTransfer) {
+		// Add call only beside a connected call: a call still ringing or being placed (fast redial)
+		// doesn't make the new one an add call.
+		let liveCalls = lc?.calls.filter { CallManager.isConnectedCall($0) } ?? []
+		if !liveCalls.isEmpty && !CallManager.instance().nextCallIsTransfer {
+		// Add call: second call is Linphone-only; CallKit keeps just the first call as the audio/background
+		// umbrella and is rebound to the remaining call if that one ends (rebindCallKitCall).
+		// Not via CallKit: holding shows iOS's full-screen UI, and without hold CallKit ends the first call.
+			let callsBefore = lc?.callsNb ?? 0
+			var pausedForAdd: [Call] = []
+			for other in liveCalls where other.state == .StreamsRunning || other.state == .Connected {
+				speakerBeforePause = isSpeakerEnabled()
+				do { try other.pause(); pausedForAdd.append(other) } catch {
+					NSLog("[AddCall] pause before add call failed: %@", error.localizedDescription)
+				}
+			}
+			placingAddCall = true
+			do { try doCall(addr: sAddr, isSas: isSas) } catch {
+				NSLog("[AddCall] add call doCall failed: %@", error.localizedDescription)
+			}
+			placingAddCall = false
+			// No new call (doCall threw or the invite returned nil): nothing will emit CallEnd/Error,
+			// so undo the hold ourselves. The StreamsRunning handler restores speakerBeforePause.
+			if (lc?.callsNb ?? 0) <= callsBefore {
+				resumeCallsPausedForFailedAddCall(pausedForAdd)
+			}
+		} else if (CallManager.callKitEnabled() && !CallManager.instance().nextCallIsTransfer) {
 			let uuid = UUID()
-//			let name = FastAddressBook.displayName(for: addr) ?? "unknow"
-            let name = "unknow"
+			// The number the user dialled, shown by CallKit (Dynamic Island, call UI).
+			// Was the literal "unknow".
+			let name = sAddr.username ?? sAddr.asStringUriOnly()
 			let handle = CXHandle(type: .generic, value: sAddr.asStringUriOnly())
 			let startCallAction = CXStartCallAction(call: uuid, handle: handle)
-			let transaction = CXTransaction(action: startCallAction)
 
 			let callInfo = CallInfo.newOutgoingCallInfo(addr: sAddr, isSas: isSas, displayName: name)
             providerDelegate?.callInfos.updateValue(callInfo, forKey: uuid)
             providerDelegate?.uuids.updateValue(uuid, forKey: "")
 
-			setHeldOtherCalls(exceptCallid: "")
-			requestTransaction(transaction, action: "startCall")
+			requestTransaction(CXTransaction(action: startCallAction), action: "startCall")
 		} else {
 			try? doCall(addr: sAddr, isSas: isSas)
 		}
+	}
+
+	/// Resumes calls paused for an add call that was never created. A call still Pausing can't be
+	/// resumed yet (Linphone refuses), so it's resumed when it reaches Paused (onCallStateChanged).
+	private func resumeCallsPausedForFailedAddCall(_ calls: [Call]) {
+		for call in calls {
+			let cid = call.callLog?.callId ?? ""
+			NSLog("[AddCall] add call not created, resuming callId=%@ state=%@", cid, "\(call.state)")
+			if call.state == .Paused {
+				do { try call.resume() } catch {
+					NSLog("[AddCall] resume after failed add call failed: %@", error.localizedDescription)
+				}
+			} else if call.state == .Pausing && !cid.isEmpty {
+				resumeWhenPaused.insert(cid)
+			}
+		}
+	}
+
+	/// A call that hasn't ended (End, Error and Released are over).
+	static func isLiveCall(_ call: Call) -> Bool {
+		return call.state != .End && call.state != .Error && call.state != .Released
+	}
+
+	/// A call that has been answered and is still up (talking, held or being re-negotiated).
+	static func isConnectedCall(_ call: Call) -> Bool {
+		switch call.state {
+		case .Connected, .StreamsRunning, .Pausing, .Paused, .PausedByRemote, .Resuming,
+		     .Updating, .UpdatedByRemote:
+			return true
+		default:
+			return false
+		}
+	}
+
+	/// A call startCall placed as an add call (no CallKit uuid of its own).
+	static func isAddCall(_ call: Call) -> Bool {
+		return CallManager.getAppData(sCall: call)?.isAddCall ?? false
+	}
+
+	/// Rebinds CallKit's call to the remaining live call (keeps audio/background); false if none, so it ends normally.
+	func rebindCallKitCall(uuid: UUID, endedCallId: String) -> Bool {
+		guard let providerDelegate = providerDelegate, let lc = lc,
+		      providerDelegate.uuids[endedCallId] == uuid else { return false }
+		guard let target = lc.calls.first(where: { call in
+			let cid = call.callLog?.callId ?? ""
+			// Only an add call: a uuid-less incoming call (ringing, or answered outside CallKit) isn't one.
+			return cid != endedCallId && !cid.isEmpty && CallManager.isLiveCall(call)
+				&& CallManager.isAddCall(call) && providerDelegate.uuids[cid] == nil
+		}), let targetCallId = target.callLog?.callId else { return false }
+		guard let callInfo = providerDelegate.callInfos[uuid] else { return false }
+		callInfo.callId = targetCallId
+		providerDelegate.callInfos.updateValue(callInfo, forKey: uuid)
+		providerDelegate.uuids.removeValue(forKey: endedCallId)
+		providerDelegate.uuids.updateValue(uuid, forKey: targetCallId)
+		let remote = target.remoteAddress
+		let name = remote?.username ?? remote?.asStringUriOnly() ?? ""
+		providerDelegate.updateCall(uuid: uuid, handle: remote?.asStringUriOnly() ?? name, displayName: name)
+		return true
 	}
 
 	func doCall(addr: Address, isSas: Bool) throws {
@@ -385,6 +472,8 @@ import AVFoundation
 		requestTransaction(transaction, action: "setHeld")
 	}
 
+	/// Holds every call except exceptCallid that isn't already paused, through setHeld
+	/// (one CXSetHeldCallAction each). Add call doesn't use this: it pauses in Linphone.
 	@objc func setHeldOtherCalls(exceptCallid: String) {
 		for call in CallManager.instance().lc!.calls {
 			if (call.callLog?.callId != exceptCallid && call.state != .Paused && call.state != .Pausing && call.state != .PausedByRemote) {
@@ -481,6 +570,19 @@ import AVFoundation
                 let appData = CallAppData()
                 CallManager.setAppData(sCall: call, appData: appData)
             }
+            if CallManager.instance().placingAddCall && call.dir == .Outgoing && cstate == .OutgoingInit {
+                CallManager.getAppData(sCall: call)?.isAddCall = true
+            }
+            if let cid = callId, !resumeWhenPaused.isEmpty {
+                if cstate == .Paused, resumeWhenPaused.remove(cid) != nil {
+                    NSLog("[AddCall] callId=%@ reached Paused after a failed add call, resuming", cid)
+                    do { try call.resume() } catch {
+                        NSLog("[AddCall] deferred resume failed: %@", error.localizedDescription)
+                    }
+                } else if !CallManager.isLiveCall(call) {
+                    resumeWhenPaused.remove(cid)
+                }
+            }
 
             switch cstate {
                 case .IncomingReceived:
@@ -575,7 +677,8 @@ import AVFoundation
                      .OutgoingProgress,
                      .OutgoingRinging,
                      .OutgoingEarlyMedia:
-                    if (CallManager.callKitEnabled()) {
+                    // An add call has no CallKit uuid: uuids[""] (if any) belongs to another call, and it isn't a REFER target.
+                    if (CallManager.callKitEnabled() && !CallManager.isAddCall(call)) {
                         let uuid = CallManager.instance().providerDelegate.uuids[""]
                         if (uuid != nil) {
                             // callId may be nil at OutgoingInit (SIP Call-ID not assigned until
@@ -632,8 +735,8 @@ import AVFoundation
                             CallManager.instance().referedFromCall = nil
                             CallManager.instance().referedToCall = nil
                         }
-                        if uuid == nil {
-                            // the call not yet connected
+                        if uuid == nil && !CallManager.isAddCall(call) {
+                            // the call not yet connected (an add call never owns uuids[""])
                             uuid = CallManager.instance().providerDelegate.uuids[""]
                         }
                         if (uuid != nil) {
@@ -646,6 +749,12 @@ import AVFoundation
                                 CallManager.instance().providerDelegate.uuids.removeValue(forKey: callId!)
                                 CallManager.instance().providerDelegate.uuids.updateValue(uuid!, forKey: callInfo!.callId)
                                 CallManager.instance().referedToCall = nil
+                                break
+                            }
+
+                            // Add call: the second call has no CallKit call. Keep CallKit's call
+                            // for the call that's left; ending it would drop the audio session.
+                            if CallManager.instance().rebindCallKitCall(uuid: uuid!, endedCallId: callId!) {
                                 break
                             }
 

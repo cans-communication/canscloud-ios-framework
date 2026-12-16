@@ -215,6 +215,25 @@ extension ProviderDelegate: CXProviderDelegate {
     public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
 		let uuid = action.callUUID
 		let callId = callInfos[uuid]?.callId
+		let endingCall = CallManager.instance().callByCallId(callId: callId)
+
+		// Add call: end only the Linphone call and fail the action so CallKit's call (and audio) survive
+		// to be rebound to the live call. Not device-tested from lock screen / Dynamic Island.
+		// Only for a plain end: failing an action fails its whole transaction, so End & Accept
+		// (end + answer in one transaction) must go the normal way or the incoming call isn't answered.
+		let transaction = provider.pendingTransactions.first { $0.actions.contains(action) }
+		let isPlainEnd = (transaction?.actions.count ?? 1) == 1
+		if isPlainEnd, let endingCall = endingCall, let cid = callId,
+		   let lc = CallManager.instance().lc,
+		   lc.calls.contains(where: { other in
+			   let otherId = other.callLog?.callId ?? ""
+			   return otherId != cid && !otherId.isEmpty && CallManager.isLiveCall(other)
+				   && CallManager.isAddCall(other) && uuids[otherId] == nil
+		   }) {
+			CallManager.instance().terminateCall(call: endingCall.getCobject)
+			action.fail()
+			return
+		}
 
 		// remove call infos first, otherwise CXEndCallAction will be called more than onece
 		if (callId != nil) {
@@ -315,6 +334,8 @@ extension ProviderDelegate: CXProviderDelegate {
 				if (call!.params?.localConferenceMode ?? false) {
 					return
 				}
+				// Already paused by add call; skip re-pausing (would fail and clobber speakerBeforePause).
+				if (call!.state == .Paused || call!.state == .Pausing) { return }
                 CallManager.instance().speakerBeforePause = CallManager.instance().isSpeakerEnabled()
 				try call!.pause()
 			} else {

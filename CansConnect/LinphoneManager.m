@@ -564,6 +564,7 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
 
     linphone_account_params_set_transport(params, transportType);
     linphone_account_params_enable_register(params, TRUE);
+    linphone_account_params_set_contact_uri_parameters(params, "app-login-type=sip");
 
     // 5. Create Auth Info
     NSString *host = domain;

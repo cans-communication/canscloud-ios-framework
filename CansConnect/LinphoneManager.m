@@ -84,7 +84,11 @@ static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc, LinphoneCh
   // until its REGISTER in flight ends. Main thread only.
   NSMutableDictionary<NSString *, NSValue *> *_accountsPendingRemoval;
   // `username@domain` of removed accounts whose unregister ended Cleared, for the settled state.
+  // Only identities in _accountsPendingRemoval or _accountsUnregistering are recorded. Main thread only.
   NSMutableSet<NSString *> *_accountsClearedAfterRemoval;
+  // `username@domain` of accounts removeAccountNow: removed and is waiting on for an unregister
+  // result (the auth grace). Main thread only.
+  NSMutableSet<NSString *> *_accountsUnregistering;
 }
 @end
 
@@ -615,6 +619,14 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"[]";
 }
 
+/// Posts kLinphoneAccountRemovalSettled for `identityNS`. Main thread.
+- (void)postAccountRemovalSettled:(NSString *)identityNS cleared:(BOOL)cleared {
+  [NSNotificationCenter.defaultCenter
+      postNotificationName:kLinphoneAccountRemovalSettled
+                    object:self
+                  userInfo:@{@"identity" : identityNS, @"state" : cleared ? @"CLEARED" : @"FAIL"}];
+}
+
 /// Removes `account` (unregistering first if `unregisters`, auth kept for the 401); posts kLinphoneAccountRemovalSettled. Main thread.
 - (void)removeAccountNow:(LinphoneAccount *)account
                 identity:(NSString *)identityNS
@@ -634,16 +646,15 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
         NSLog(@"[CansConnect] Auth info removed for %@", identityNS);
       }
     }
+    [self->_accountsUnregistering removeObject:identityNS];
     BOOL cleared = [self->_accountsClearedAfterRemoval containsObject:identityNS];
     [self->_accountsClearedAfterRemoval removeObject:identityNS];
-    [NSNotificationCenter.defaultCenter
-        postNotificationName:kLinphoneAccountRemovalSettled
-                      object:self
-                    userInfo:@{@"identity" : identityNS, @"state" : cleared ? @"CLEARED" : @"FAIL"}];
+    [self postAccountRemovalSettled:identityNS cleared:cleared];
   };
 
   if (unregisters) {
-    if (!_accountsClearedAfterRemoval) _accountsClearedAfterRemoval = [NSMutableSet set];
+    if (!_accountsUnregistering) _accountsUnregistering = [NSMutableSet set];
+    [_accountsUnregistering addObject:identityNS];
     [_accountsClearedAfterRemoval removeObject:identityNS];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAccountRemovalAuthGraceSec * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
@@ -674,6 +685,12 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
                   username:[identityNS substringToIndex:at.location]
                     domain:[identityNS substringFromIndex:at.location + 1]
                unregisters:registered];
+  } else {
+    // Already gone from the core (or the core is gone): nothing to unregister, but a host
+    // waiting for the settled notification must still get one.
+    NSLog(@"[CansConnect] %@ no longer in the core, removal settled FAIL", identityNS);
+    [_accountsClearedAfterRemoval removeObject:identityNS];
+    [self postAccountRemovalSettled:identityNS cleared:NO];
   }
   linphone_account_unref(account);
 }
@@ -684,7 +701,10 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
                                       state:(LinphoneRegistrationState)state {
   if (![identityNS isKindOfClass:[NSString class]] || identityNS.length == 0) return;
   dispatch_async(dispatch_get_main_queue(), ^{
-    if (state == LinphoneRegistrationCleared) {
+    // Only for an account being removed: a Cleared from any other account (register disabled,
+    // a late Cleared after the grace) must not mark a later removal of the same identity CLEARED.
+    if (state == LinphoneRegistrationCleared &&
+        (self->_accountsPendingRemoval[identityNS] || [self->_accountsUnregistering containsObject:identityNS])) {
       if (!self->_accountsClearedAfterRemoval) self->_accountsClearedAfterRemoval = [NSMutableSet set];
       [self->_accountsClearedAfterRemoval addObject:identityNS];
     }
@@ -755,16 +775,39 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
           if (!self->_accountsPendingRemoval) self->_accountsPendingRemoval = [NSMutableDictionary dictionary];
           if (self->_accountsPendingRemoval[identityNS]) break;
           linphone_account_ref(account);
-          self->_accountsPendingRemoval[identityNS] = [NSValue valueWithPointer:account];
+          // This NSValue object identifies this removal: the timers below act only while it is
+          // still the pending entry, never on a later removal of the same identity.
+          NSValue *pending = [NSValue valueWithPointer:account];
+          self->_accountsPendingRemoval[identityNS] = pending;
           NSLog(@"[CansConnect] %@ is registering, removal waits for it to end", identityNS);
           dispatch_after(
               dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAccountRemovalRegisteringTimeoutSec * NSEC_PER_SEC)),
               dispatch_get_main_queue(), ^{
-                if (self->_accountsPendingRemoval[identityNS]) {
-                  NSLog(@"[CansConnect] %@ still registering after %.0f s, removing anyway",
+                if (self->_accountsPendingRemoval[identityNS] != pending) return;
+                // Removing it mid-REGISTER sends no unregister. Disable register first, which
+                // sends one (as Android CansCenter.unregisterForRemoval), keeping the auth info
+                // for the server's challenge; Cleared then removes it (handleRegistration...),
+                // otherwise the grace below does. Main queue, outside any Core callback.
+                if (theLinphoneCore &&
+                    linphone_account_params_get_register_enabled(linphone_account_get_params(account))) {
+                  NSLog(@"[CansConnect] %@ still registering after %.0f s, unregistering before removal",
                         identityNS, kAccountRemovalRegisteringTimeoutSec);
-                  [self removePendingAccount:identityNS];
+                  LinphoneAccountParams *off = linphone_account_params_clone(linphone_account_get_params(account));
+                  linphone_account_params_enable_register(off, FALSE);
+                  linphone_account_set_params(account, off);
+                  linphone_account_params_unref(off);
+                  dispatch_after(
+                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAccountRemovalAuthGraceSec * NSEC_PER_SEC)),
+                      dispatch_get_main_queue(), ^{
+                        if (self->_accountsPendingRemoval[identityNS] != pending) return;
+                        NSLog(@"[CansConnect] %@ no unregister result, removing anyway", identityNS);
+                        [self removePendingAccount:identityNS];
+                      });
+                  return;
                 }
+                NSLog(@"[CansConnect] %@ still registering after %.0f s, removing anyway",
+                      identityNS, kAccountRemovalRegisteringTimeoutSec);
+                [self removePendingAccount:identityNS];
               });
           break;
         }
@@ -3249,15 +3292,28 @@ static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc,
 }
 
 - (void)removeAccountAll {
+  // Main thread, like removeAccountAtIndex: — _accountsPendingRemoval and the Core are main-only.
+  void (^work)(void) = ^{
     [[[CANSSignInUserStore alloc] initWithDefaults:[NSUserDefaults standardUserDefaults]]
         removeAllSignInData];
-    for (NSValue *value in _accountsPendingRemoval.allValues) {
-        linphone_account_unref((LinphoneAccount *)value.pointerValue);
-    }
-    [_accountsPendingRemoval removeAllObjects];
+    NSDictionary<NSString *, NSValue *> *pending = [self->_accountsPendingRemoval copy];
+    [self->_accountsPendingRemoval removeAllObjects];
+    [self->_accountsUnregistering removeAllObjects];
+    [self->_accountsClearedAfterRemoval removeAllObjects];
+    [pending enumerateKeysAndObjectsUsingBlock:^(NSString *identityNS, NSValue *value, BOOL *stop) {
+      linphone_account_unref((LinphoneAccount *)value.pointerValue);
+      // A host waiting for this removal must still get its settled notification.
+      [self postAccountRemovalSettled:identityNS cleared:NO];
+    }];
     if (!theLinphoneCore) return;
     [self chatCleanupAll];
     linphone_core_clear_accounts(theLinphoneCore);
+  };
+  if ([NSThread isMainThread]) {
+    work();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), work);
+  }
 }
 
 #pragma mark - Chat Callbacks
@@ -4193,6 +4249,23 @@ static void linphone_iphone_info_received(LinphoneCore *lc, LinphoneCall *call, 
     return @"udp";
 }
 
+/// `app-login-type` from an account's contact URI parameters, or @"" when absent.
+static NSString *CANSLoginTypeOfParams(const LinphoneAccountParams *params) {
+  const char *cp = params ? linphone_account_params_get_contact_uri_parameters(params) : NULL;
+  if (!cp) return @"";
+  for (NSString *part in [[NSString stringWithUTF8String:cp] componentsSeparatedByString:@";"]) {
+    NSString *trimmed = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if ([trimmed hasPrefix:@"app-login-type="]) {
+      return [trimmed substringFromIndex:@"app-login-type=".length];
+    }
+  }
+  return @"";
+}
+
+- (BOOL)checkSessionCansLogin {
+  return NO;
+}
+
 static NSString *const kCANSSessionValid = @"VALID";
 static NSString *const kCANSSessionExpired = @"EXPIRED";
 static NSString *const kCANSSessionNone = @"NO_SESSION";
@@ -4213,6 +4286,16 @@ static NSString *const kCANSSessionNone = @"NO_SESSION";
     LinphoneAccount *account = linphone_core_get_default_account(theLinphoneCore);
     if (!account) account = (LinphoneAccount *)accounts->data;
     const LinphoneAccountParams *params = account ? linphone_account_get_params(account) : NULL;
+
+    // Only a CANS login has a session (Android: loginType != ACCOUNT -> NO_SESSION). An account
+    // with no tag is a raw-SIP login from before SIP accounts were tagged: CANS logins carry
+    // `app-login-type=cans` since 1.0.15.
+    NSString *loginType = CANSLoginTypeOfParams(params);
+    if (![loginType isEqualToString:@"cans"]) {
+      NSLog(@"[CansConnect] checkSessionCansLogin: login type '%@' is not cans", loginType);
+      finish(kCANSSessionNone);
+      return;
+    }
     const LinphoneAddress *identity = params ? linphone_account_params_get_identity_address(params) : NULL;
     const char *u = identity ? linphone_address_get_username(identity) : NULL;
     const char *d = identity ? linphone_address_get_domain(identity) : NULL;

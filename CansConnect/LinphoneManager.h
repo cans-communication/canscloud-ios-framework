@@ -211,7 +211,10 @@ extern NSString *const kLinphoneAccountRemovalSettled;
 - (int)getAVPF;
 - (int)getAvpfRrInterval;
 - (NSString *)getTransport;
+/// VALID / EXPIRED / NO_SESSION for the default account, same rules as Android
 - (void)checkSessionCansLoginWithCompletion:(void (^)(NSString *status))completion;
+- (BOOL)checkSessionCansLogin
+    __attribute__((deprecated("Use checkSessionCansLoginWithCompletion:")));
 
 @end
 

@@ -18,6 +18,9 @@ NSString *const kLinphoneCallStateUpdate = @"LinphoneCallStateUpdate";
 NSString *const kLinphoneAudioDeviceUpdate = @"LinphoneAudioDeviceUpdate";
 NSString *const kLinphoneRemoteVideoStateUpdate = @"LinphoneRemoteVideoStateUpdate";
 NSString *const kCansCustomRegistrationEvent = @"CansCustomRegistrationEvent";
+NSString *const kLinphoneAccountRemovalSettled = @"LinphoneAccountRemovalSettled";
+static const double kAccountRemovalRegisteringTimeoutSec = 8.0;
+static const double kAccountRemovalAuthGraceSec = 3.0;
 
 // Prototypes for C callbacks
 static void linphone_iphone_registration_state(LinphoneCore *lc,
@@ -77,6 +80,11 @@ static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc, LinphoneCh
   // killed-app CallKit regression. _lastRemoteAPNsToken is retained by injectRemoteAPNsToken:
   // below (stored but not applied) for potential future rework.
   NSString *_lastRemoteAPNsToken;
+  // `username@domain` → ref'd LinphoneAccount (NSValue) that removeAccountAtIndex: is holding back
+  // until its REGISTER in flight ends. Main thread only.
+  NSMutableDictionary<NSString *, NSValue *> *_accountsPendingRemoval;
+  // `username@domain` of removed accounts whose unregister ended Cleared, for the settled state.
+  NSMutableSet<NSString *> *_accountsClearedAfterRemoval;
 }
 @end
 
@@ -430,6 +438,8 @@ static const float kVideoDeadBandwidthKbps = 1.0f;
                     object:self
                   userInfo:dict];
 
+  [self handleRegistrationForPendingRemoval:dict[@"identity"] state:state];
+
   // Mirror Android onAccountRegistrationStateChanged: if registration succeeded
   // but FCM push params are missing, ask NativeModuleiOS to inject the token.
   if (state == LinphoneRegistrationOk) {
@@ -604,6 +614,88 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"[]";
 }
 
+/// Removes `account` (unregistering first if `unregisters`, auth kept for the 401); posts kLinphoneAccountRemovalSettled. Main thread.
+- (void)removeAccountNow:(LinphoneAccount *)account
+                identity:(NSString *)identityNS
+                username:(NSString *)usernameNS
+                  domain:(NSString *)domainNS
+             unregisters:(BOOL)unregisters {
+  linphone_core_remove_account(theLinphoneCore, account);
+  NSLog(@"[CansConnect] Removed account %@ (%@)", identityNS,
+        unregisters ? @"unregister in flight" : @"was not registered");
+
+  void (^finish)(void) = ^{
+    if (theLinphoneCore) {
+      const LinphoneAuthInfo *ai = linphone_core_find_auth_info(
+          theLinphoneCore, NULL, [usernameNS UTF8String], [domainNS UTF8String]);
+      if (ai) {
+        linphone_core_remove_auth_info(theLinphoneCore, ai);
+        NSLog(@"[CansConnect] Auth info removed for %@", identityNS);
+      }
+    }
+    BOOL cleared = [self->_accountsClearedAfterRemoval containsObject:identityNS];
+    [self->_accountsClearedAfterRemoval removeObject:identityNS];
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:kLinphoneAccountRemovalSettled
+                      object:self
+                    userInfo:@{@"identity" : identityNS, @"state" : cleared ? @"CLEARED" : @"FAIL"}];
+  };
+
+  if (unregisters) {
+    if (!_accountsClearedAfterRemoval) _accountsClearedAfterRemoval = [NSMutableSet set];
+    [_accountsClearedAfterRemoval removeObject:identityNS];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAccountRemovalAuthGraceSec * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), finish);
+  } else {
+    finish();
+  }
+}
+
+/// Removes an account held back by removeAccountAtIndex: (REGISTER in flight). Main thread.
+- (void)removePendingAccount:(NSString *)identityNS {
+  NSValue *value = _accountsPendingRemoval[identityNS];
+  if (!value) return;
+  [_accountsPendingRemoval removeObjectForKey:identityNS];
+  LinphoneAccount *account = (LinphoneAccount *)value.pointerValue;
+  NSRange at = [identityNS rangeOfString:@"@" options:NSBackwardsSearch];
+  BOOL inCore = NO;
+  if (theLinphoneCore) {
+    for (const bctbx_list_t *it = linphone_core_get_account_list(theLinphoneCore); it; it = it->next) {
+      if (it->data == account) { inCore = YES; break; }
+    }
+  }
+  if (inCore && at.location != NSNotFound) {
+    BOOL registered = linphone_account_get_state(account) == LinphoneRegistrationOk ||
+                      linphone_account_get_state(account) == LinphoneRegistrationProgress ||
+                      linphone_account_get_state(account) == LinphoneRegistrationRefreshing;
+    [self removeAccountNow:account
+                  identity:identityNS
+                  username:[identityNS substringToIndex:at.location]
+                    domain:[identityNS substringFromIndex:at.location + 1]
+               unregisters:registered];
+  }
+  linphone_account_unref(account);
+}
+
+/// From onRegister: a REGISTER held back by removeAccountAtIndex: has ended (remove now, Linphone
+/// then unregisters an Ok account), or a removed account's unregister ended Cleared.
+- (void)handleRegistrationForPendingRemoval:(NSString *)identityNS
+                                      state:(LinphoneRegistrationState)state {
+  if (![identityNS isKindOfClass:[NSString class]] || identityNS.length == 0) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (state == LinphoneRegistrationCleared) {
+      if (!self->_accountsClearedAfterRemoval) self->_accountsClearedAfterRemoval = [NSMutableSet set];
+      [self->_accountsClearedAfterRemoval addObject:identityNS];
+    }
+    if (!self->_accountsPendingRemoval[identityNS]) return;
+    if (state == LinphoneRegistrationOk || state == LinphoneRegistrationFailed ||
+        state == LinphoneRegistrationCleared) {
+      // Out of the Core callback (dispatch_async): the Core isn't mutated from inside it.
+      [self removePendingAccount:identityNS];
+    }
+  });
+}
+
 - (void)removeAccountAtIndex:(NSInteger)index {
   // All Linphone core mutations must run on the main thread — matches the
   // pattern used by setDefaultAccount: and setDefaultAccountSync:. Guards against
@@ -644,29 +736,41 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
                                                                             domainNS]];
         }
 
-        // Remove the account FIRST. This queues an unregister (REGISTER Expires: 0).
-        // The SIP proxy replies 401 with a fresh nonce; Linphone must re-authenticate
-        // to complete the unregister, which requires the auth info to still be present.
-        linphone_core_remove_account(theLinphoneCore, account);
-        NSLog(@"[CansConnect] Removed account at index: %ld (unregister in flight)", (long)index);
+        if (usernameNS.length == 0 || domainNS.length == 0) {
+          linphone_core_remove_account(theLinphoneCore, account);
+          NSLog(@"[CansConnect] Removed account at index: %ld (no identity)", (long)index);
+          break;
+        }
+        NSString *identityNS = [NSString stringWithFormat:@"%@@%@", usernameNS, domainNS];
+        LinphoneRegistrationState regState = linphone_account_get_state(account);
+        BOOL registerEnabled = linphone_account_params_get_register_enabled(params);
 
-        // Defer auth-info removal so the 401 challenge on the unregister can be answered.
-        // Without this delay, the server keeps the contact + VoIP push token bound to
-        // this device, and subsequent calls to the signed-out user still route here.
-        if (usernameNS.length > 0 && domainNS.length > 0) {
+        if (registerEnabled && (regState == LinphoneRegistrationProgress ||
+                                regState == LinphoneRegistrationRefreshing)) {
+          // Removing an account while its REGISTER is in flight sends no unregister: the
+          // REGISTER ends Ok and the server keeps the registration (seen on Android, SIT). Hold
+          // the removal until that REGISTER ends (handleRegistrationForPendingRemoval:), or the
+          // timeout below. Same as Android CansCenter.removeAccount.
+          if (!self->_accountsPendingRemoval) self->_accountsPendingRemoval = [NSMutableDictionary dictionary];
+          if (self->_accountsPendingRemoval[identityNS]) break;
+          linphone_account_ref(account);
+          self->_accountsPendingRemoval[identityNS] = [NSValue valueWithPointer:account];
+          NSLog(@"[CansConnect] %@ is registering, removal waits for it to end", identityNS);
           dispatch_after(
-              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAccountRemovalRegisteringTimeoutSec * NSEC_PER_SEC)),
               dispatch_get_main_queue(), ^{
-                if (!theLinphoneCore) return;
-                const LinphoneAuthInfo *ai = linphone_core_find_auth_info(
-                    theLinphoneCore, NULL, [usernameNS UTF8String], [domainNS UTF8String]);
-                if (ai) {
-                  linphone_core_remove_auth_info(theLinphoneCore, ai);
-                  NSLog(@"[CansConnect] Auth info removed for %@@%@ after unregister settled",
-                        usernameNS, domainNS);
+                if (self->_accountsPendingRemoval[identityNS]) {
+                  NSLog(@"[CansConnect] %@ still registering after %.0f s, removing anyway",
+                        identityNS, kAccountRemovalRegisteringTimeoutSec);
+                  [self removePendingAccount:identityNS];
                 }
               });
+          break;
         }
+
+        BOOL isRegistered = registerEnabled && regState == LinphoneRegistrationOk;
+        [self removeAccountNow:account identity:identityNS username:usernameNS domain:domainNS
+                  unregisters:isRegistered];
         break;
       }
       currentIndex++;
@@ -3146,6 +3250,10 @@ static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc,
 - (void)removeAccountAll {
     [[[CANSSignInUserStore alloc] initWithDefaults:[NSUserDefaults standardUserDefaults]]
         removeAllSignInData];
+    for (NSValue *value in _accountsPendingRemoval.allValues) {
+        linphone_account_unref((LinphoneAccount *)value.pointerValue);
+    }
+    [_accountsPendingRemoval removeAllObjects];
     if (!theLinphoneCore) return;
     [self chatCleanupAll];
     linphone_core_clear_accounts(theLinphoneCore);

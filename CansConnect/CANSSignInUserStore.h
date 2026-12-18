@@ -26,6 +26,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Required because domains can differ, leaving only the identity as a reference upon account removal.
 - (void)setSignInAddress:(NSString *)sipAddress forIdentityAddress:(NSString *)identityAddress;
 
+/// The sign-in address recorded for `identityAddress` (the key its access token is stored under), or `nil`.
+- (nullable NSString *)signInAddressForIdentityAddress:(NSString *)identityAddress;
+
 /// Removes the stored user and recorded sign-in address for the account matching `identityAddress`.
 - (void)removeSignInDataForIdentityAddress:(NSString *)identityAddress;
 

@@ -29,6 +29,7 @@ extern NSString *const kLinphoneCallStateUpdate;
 extern NSString *const kLinphoneAudioDeviceUpdate;
 extern NSString *const kLinphoneRemoteVideoStateUpdate;
 extern NSString *const kCansCustomRegistrationEvent;
+extern NSString *const kLinphoneAccountRemovalSettled;
 
 @interface LinphoneManager : NSObject
 
@@ -210,7 +211,10 @@ extern NSString *const kCansCustomRegistrationEvent;
 - (int)getAVPF;
 - (int)getAvpfRrInterval;
 - (NSString *)getTransport;
-- (BOOL)checkSessionCansLogin;
+/// VALID / EXPIRED / NO_SESSION for the default account, same rules as Android
+- (void)checkSessionCansLoginWithCompletion:(void (^)(NSString *status))completion;
+- (BOOL)checkSessionCansLogin
+    __attribute__((deprecated("Use checkSessionCansLoginWithCompletion:")));
 
 @end
 

@@ -1191,7 +1191,7 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   }
   LinphoneStatus status = linphone_conference_add_participants(conference, calls);
   bctbx_list_free(calls);
-  NSLog(@"[Conference] merging %d calls, add_participants status=%d", callsCount, status);
+  if (status != 0) NSLog(@"[Conference] merge: add_participants failed status=%d", status);
 }
 
 // Split back into separate calls, like Android (CansCenter.splitConference): remove every participant
@@ -1203,14 +1203,12 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   // Removing the last participant may destroy the conference; hold it meanwhile.
   linphone_conference_ref(conference);
   bctbx_list_t *participants = linphone_conference_get_participant_list(conference);
-  int count = (int)bctbx_list_size(participants);
   for (bctbx_list_t *it = participants; it != NULL; it = it->next) {
     LinphoneStatus status =
         linphone_conference_remove_participant_2(conference, (LinphoneParticipant *)it->data);
     if (status != 0) NSLog(@"[Conference] split: remove participant failed status=%d", status);
   }
   bctbx_list_free_with_data(participants, (bctbx_list_free_func)linphone_participant_unref);
-  NSLog(@"[Conference] split: removed %d participant(s)", count);
 
   // Android waits 200 ms before terminating; do it without blocking the main thread.
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),

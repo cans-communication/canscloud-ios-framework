@@ -1151,10 +1151,22 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
 // linphone_core_add_to_conference only added the current call, leaving held calls held.
 - (void)startConference {
   if (!theLinphoneCore) return;
-  const bctbx_list_t *calls = linphone_core_get_calls(theLinphoneCore);
+  // Only answered calls: a call still ringing or dialing must not be joined
+  // into the conference before anyone picks it up.
+  bctbx_list_t *calls = NULL;
+  for (const bctbx_list_t *it = linphone_core_get_calls(theLinphoneCore); it != NULL;
+       it = it->next) {
+    LinphoneCall *call = (LinphoneCall *)it->data;
+    LinphoneCallState state = linphone_call_get_state(call);
+    if (state == LinphoneCallStateStreamsRunning || state == LinphoneCallStatePaused ||
+        state == LinphoneCallStatePausedByRemote) {
+      calls = bctbx_list_append(calls, call);
+    }
+  }
   int callsCount = (int)bctbx_list_size(calls);
   if (callsCount < 2) {
-    NSLog(@"[Conference] merge skipped, %d call(s)", callsCount);
+    NSLog(@"[Conference] merge skipped, %d answered call(s)", callsCount);
+    bctbx_list_free(calls);
     return;
   }
 
@@ -1174,9 +1186,11 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   linphone_conference_params_unref(params);
   if (!conference) {
     NSLog(@"[Conference] merge failed: conference not created");
+    bctbx_list_free(calls);
     return;
   }
   LinphoneStatus status = linphone_conference_add_participants(conference, calls);
+  bctbx_list_free(calls);
   NSLog(@"[Conference] merging %d calls, add_participants status=%d", callsCount, status);
 }
 

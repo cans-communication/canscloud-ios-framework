@@ -1126,7 +1126,17 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
 }
 
 - (BOOL)isInConference {
-  return linphone_core_get_conference(theLinphoneCore) != NULL;
+  if (!theLinphoneCore) return NO;
+  LinphoneConference *conf = linphone_core_get_conference(theLinphoneCore);
+  if (!conf) return NO;
+  LinphoneConferenceState state = linphone_conference_get_state(conf);
+  if (state == LinphoneConferenceStateTerminationPending ||
+      state == LinphoneConferenceStateTerminated ||
+      state == LinphoneConferenceStateTerminationFailed ||
+      state == LinphoneConferenceStateDeleted) {
+    return NO;
+  }
+  return linphone_conference_get_participant_count(conf) > 0;
 }
 
 - (void)pauseCallAtIndex:(NSInteger)index phoneNumber:(NSString *)phone {
@@ -1136,13 +1146,81 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   if (call) linphone_call_pause(call);
 }
 
+// Merge all calls into one locally hosted, audio-only conference, like Android
+// (CansCenter.mergeCallsIntoConference + CansUtils.createGroupCall). The old
+// linphone_core_add_to_conference only added the current call, leaving held calls held.
 - (void)startConference {
-  linphone_core_add_to_conference(
-      theLinphoneCore, linphone_core_get_current_call(theLinphoneCore));
+  if (!theLinphoneCore) return;
+  // Only answered calls: a call still ringing or dialing must not be joined
+  // into the conference before anyone picks it up.
+  bctbx_list_t *calls = NULL;
+  for (const bctbx_list_t *it = linphone_core_get_calls(theLinphoneCore); it != NULL;
+       it = it->next) {
+    LinphoneCall *call = (LinphoneCall *)it->data;
+    LinphoneCallState state = linphone_call_get_state(call);
+    if (state == LinphoneCallStateStreamsRunning || state == LinphoneCallStatePaused ||
+        state == LinphoneCallStatePausedByRemote) {
+      calls = bctbx_list_append(calls, call);
+    }
+  }
+  int callsCount = (int)bctbx_list_size(calls);
+  if (callsCount < 2) {
+    NSLog(@"[Conference] merge skipped, %d answered call(s)", callsCount);
+    bctbx_list_free(calls);
+    return;
+  }
+
+  LinphoneConferenceParams *params =
+      linphone_core_create_conference_params_2(theLinphoneCore, NULL);
+  linphone_conference_params_enable_audio(params, TRUE);
+  linphone_conference_params_enable_video(params, FALSE);
+  linphone_conference_params_enable_chat(params, FALSE);
+  linphone_conference_params_set_account(
+      params, linphone_core_get_default_account(theLinphoneCore));
+  linphone_conference_params_set_subject(params, "Local group call");
+  linphone_conference_params_set_security_level(
+      params, LinphoneConferenceSecurityLevelPointToPoint);
+
+  LinphoneConference *conference =
+      linphone_core_create_conference_with_params(theLinphoneCore, params);
+  linphone_conference_params_unref(params);
+  if (!conference) {
+    NSLog(@"[Conference] merge failed: conference not created");
+    bctbx_list_free(calls);
+    return;
+  }
+  LinphoneStatus status = linphone_conference_add_participants(conference, calls);
+  bctbx_list_free(calls);
+  if (status != 0) NSLog(@"[Conference] merge: add_participants failed status=%d", status);
 }
 
+// Split back into separate calls, like Android (CansCenter.splitConference): remove every participant
+// (back to one-to-one calls), then end the conference. linphone_core_leave_conference only removed us.
 - (void)splitConference {
-  linphone_core_leave_conference(theLinphoneCore);
+  if (!theLinphoneCore) return;
+  LinphoneConference *conference = linphone_core_get_conference(theLinphoneCore);
+  if (!conference) return;
+  // Removing the last participant may destroy the conference; hold it meanwhile.
+  linphone_conference_ref(conference);
+  bctbx_list_t *participants = linphone_conference_get_participant_list(conference);
+  for (bctbx_list_t *it = participants; it != NULL; it = it->next) {
+    LinphoneStatus status =
+        linphone_conference_remove_participant_2(conference, (LinphoneParticipant *)it->data);
+    if (status != 0) NSLog(@"[Conference] split: remove participant failed status=%d", status);
+  }
+  bctbx_list_free_with_data(participants, (bctbx_list_free_func)linphone_participant_unref);
+
+  // Android waits 200 ms before terminating; do it without blocking the main thread.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+    LinphoneConferenceState state = linphone_conference_get_state(conference);
+    if (state != LinphoneConferenceStateTerminationPending &&
+        state != LinphoneConferenceStateTerminated &&
+        state != LinphoneConferenceStateDeleted) {
+      linphone_conference_terminate(conference);
+    }
+    linphone_conference_unref(conference);
+  });
 }
 
 - (void)dtmfKeypad:(NSString *)numberDtmf key:(NSString *)key {

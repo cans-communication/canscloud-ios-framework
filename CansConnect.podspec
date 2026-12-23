@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'CansConnect'
-  s.version          = '1.1.2'
+  s.version          = '1.1.3'
   s.summary          = 'CansConnect ios sdk development for CANScall'
   s.homepage         = 'https://cans.cc'
   s.license          = { :type => 'MIT' }

@@ -2102,7 +2102,10 @@ static void linphone_iphone_audio_devices_list_updated(LinphoneCore *lc) {
   NSData *jsonData = [NSJSONSerialization dataWithJSONObject:loginBody options:0 error:&jsonError];
   loginRequest.HTTPBody = jsonData;
 
+#if DEBUG
+  // Debug builds only: the user@domain identifies the account, so release builds keep it out of the system log.
   NSLog(@"[CansConnect] V3 Login Request: URL=%@ username=%@", loginUrlString, fullUsername);
+#endif
 
   NSURLSession *session = [NSURLSession sharedSession];
   [[session dataTaskWithRequest:loginRequest

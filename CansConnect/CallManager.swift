@@ -148,6 +148,14 @@ import AVFoundation
 		}
 	}
 
+	/// The host app's name for `remote` (`CansBase.callerDisplayNameResolver`), or nil to keep the SIP name.
+	static func resolvedCallerName(remote: Address?, local: Address?) -> String? {
+		guard let resolver = CansBase.callerDisplayNameResolver,
+		      let remoteUri = remote?.asStringUriOnly(), !remoteUri.isEmpty,
+		      let name = resolver(remoteUri, local?.asStringUriOnly() ?? "") else { return nil }
+		return name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : name
+	}
+
 	// From ios13, display the callkit view when the notification is received.
     // hasVideo: initial value from push payload (default false); overridden by
     // onCallStateChanged(.IncomingReceived) → updateCall once the INVITE arrives.
@@ -169,7 +177,8 @@ import AVFoundation
 		let call = CallManager.instance().callByCallId(callId: callId)
 		if (call != nil) {
             let addr = call!.remoteAddress
-            let displayName = addr?.displayName?.isEmpty == false ? addr!.displayName! : (addr?.username ?? "Unknown")
+            let displayName = CallManager.resolvedCallerName(remote: addr, local: call!.callLog?.localAddress)
+                ?? (addr?.displayName?.isEmpty == false ? addr!.displayName! : (addr?.username ?? "Unknown"))
             // Call is already in Linphone — use actual remote params instead of push hint.
             // videoEnabled is true even when the video m= line has a=inactive, so also
             // check direction: only treat the call as video when direction is not Inactive.
@@ -264,7 +273,8 @@ import AVFoundation
 			let uuid = UUID()
 			// The number the user dialled, shown by CallKit (Dynamic Island, call UI).
 			// Was the literal "unknow".
-			let name = sAddr.username ?? sAddr.asStringUriOnly()
+			let name = CallManager.resolvedCallerName(remote: sAddr, local: lc?.defaultAccount?.params?.identityAddress)
+				?? sAddr.username ?? sAddr.asStringUriOnly()
 			let handle = CXHandle(type: .generic, value: sAddr.asStringUriOnly())
 			let startCallAction = CXStartCallAction(call: uuid, handle: handle)
 
@@ -331,7 +341,8 @@ import AVFoundation
 		providerDelegate.uuids.removeValue(forKey: endedCallId)
 		providerDelegate.uuids.updateValue(uuid, forKey: targetCallId)
 		let remote = target.remoteAddress
-		let name = remote?.username ?? remote?.asStringUriOnly() ?? ""
+		let name = CallManager.resolvedCallerName(remote: remote, local: target.callLog?.localAddress)
+			?? remote?.username ?? remote?.asStringUriOnly() ?? ""
 		providerDelegate.updateCall(uuid: uuid, handle: remote?.asStringUriOnly() ?? name, displayName: name)
 		return true
 	}
@@ -587,8 +598,9 @@ import AVFoundation
             switch cstate {
                 case .IncomingReceived:
                     let addr = call.remoteAddress
-                    // Use SIP display name if set, otherwise fall back to the username (extension number).
-                    let displayName = addr?.displayName?.isEmpty == false ? addr!.displayName! : (addr?.username ?? "Unknown")
+                    // Host app's name (company contacts) first, then SIP display name, then the username (extension number).
+                    let displayName = CallManager.resolvedCallerName(remote: addr, local: call.callLog?.localAddress)
+                        ?? (addr?.displayName?.isEmpty == false ? addr!.displayName! : (addr?.username ?? "Unknown"))
                     NSLog("[CallManager] IncomingReceived: callId=%@, videoEnabled=%d, videoDirection=%d, hasVideo=%d, displayName=%@",
                           callId ?? "nil",
                           remoteParams?.videoEnabled ?? false ? 1 : 0,

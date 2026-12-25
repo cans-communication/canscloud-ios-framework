@@ -270,6 +270,11 @@ import linphonesw
         CallManager.instance().setCore(core: core)
     }
 
+    /// Host-app hook for CallKit's caller name. Called on main with remote/local SIP URIs; return nil/blank
+    /// to keep the SIP name. Must be sync and cheap; set in `didFinishLaunching` before PushKit registers.
+    /// Not applied to the push-only "Calling" placeholder (replaced on `.IncomingReceived`).
+    @objc public static var callerDisplayNameResolver: ((_ remoteUri: String, _ localUri: String) -> String?)?
+
     /// Called from AppDelegate's PKPushRegistryDelegate when a VoIP push arrives.
     /// Must be called synchronously on the main thread before the PushKit completion handler returns.
     /// hasVideo should be parsed from the push payload; defaults to false (audio) when absent.

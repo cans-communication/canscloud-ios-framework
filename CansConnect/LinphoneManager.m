@@ -13,6 +13,10 @@
 
 static LinphoneCore *theLinphoneCore = nil;
 static NSString *const kCANSApiLoginURL = @"com.canscloud.apiLoginURL";
+// Per sign-in address (`<extension>@<sign-in domain>`, the same key as the access token), so a
+// session check always calls the server that account signed in to. The trailing "." keeps the
+// global key above out of a prefix match.
+static NSString *const kCANSApiLoginURLKeyPrefix = @"com.canscloud.apiLoginURL.";
 NSString *const kLinphoneRegistrationUpdate = @"LinphoneRegistrationUpdate";
 NSString *const kLinphoneCallStateUpdate = @"LinphoneCallStateUpdate";
 NSString *const kLinphoneAudioDeviceUpdate = @"LinphoneAudioDeviceUpdate";
@@ -752,9 +756,15 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
         // `<extension>@<sign-in domain>`, which the identity can't rebuild, so the store looks up
         // the sign-in address recorded for this identity and removes that user alone.
         if (usernameNS.length > 0 && domainNS.length > 0) {
-          [[[CANSSignInUserStore alloc] initWithDefaults:[NSUserDefaults standardUserDefaults]]
-              removeSignInDataForIdentityAddress:[NSString stringWithFormat:@"%@@%@", usernameNS,
-                                                                            domainNS]];
+          CANSSignInUserStore *signInUserStore =
+              [[CANSSignInUserStore alloc] initWithDefaults:[NSUserDefaults standardUserDefaults]];
+          NSString *identityAddress = [NSString stringWithFormat:@"%@@%@", usernameNS, domainNS];
+          // Read the sign-in address first (keys the API URL), then remove now so a quick re-sign-in keeps its new URL.
+          NSString *signInAddress = [signInUserStore signInAddressForIdentityAddress:identityAddress];
+          [[NSUserDefaults standardUserDefaults]
+              removeObjectForKey:[kCANSApiLoginURLKeyPrefix
+                                     stringByAppendingString:signInAddress ?: identityAddress]];
+          [signInUserStore removeSignInDataForIdentityAddress:identityAddress];
         }
 
         if (usernameNS.length == 0 || domainNS.length == 0) {
@@ -2059,8 +2069,6 @@ static void linphone_iphone_audio_devices_list_updated(LinphoneCore *lc) {
   domain = [domain stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
   apiURL = [apiURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 
-  NSLog(@"[CansConnect] DEBUG: trimmed username=[%@] len=%lu, domain=[%@] len=%lu", username, (unsigned long)username.length, domain, (unsigned long)domain.length);
-
   if (!username.length || !password.length || !domain.length) {
     NSLog(@"[CansConnect] registerCansAccountWithUsername: empty inputs");
     [self postCansEventWithState:@"FAIL" payloadDictionary:@{}];
@@ -2071,15 +2079,14 @@ static void linphone_iphone_audio_devices_list_updated(LinphoneCore *lc) {
     apiURL = [apiURL stringByAppendingString:@"/"];
   }
 
-  [[NSUserDefaults standardUserDefaults] setObject:apiURL forKey:kCANSApiLoginURL];
+  // The API URL is stored only once this server accepts the sign-in (below): a failed sign-in to
+  // another server must not move the session check or password-set of a working account.
 
   NSString *md5Password = [self md5Hash:password];
   // Build fullUsername without stringWithFormat to avoid any weirdness
   NSString *fullUsername = [username stringByAppendingString:@"@"];
   fullUsername = [fullUsername stringByAppendingString:domain];
 
-  NSData *fullUserBytes = [fullUsername dataUsingEncoding:NSUTF8StringEncoding];
-  NSLog(@"[CansConnect] fullUsername: %@ (bytes: %@)", fullUsername, fullUserBytes);
   NSString *loginUrlString = [NSString stringWithFormat:@"%@api/v3/sign-in/cc", apiURL];
   NSURL *loginUrl = [NSURL URLWithString:loginUrlString];
   NSMutableURLRequest *loginRequest = [NSMutableURLRequest requestWithURL:loginUrl];
@@ -2095,7 +2102,10 @@ static void linphone_iphone_audio_devices_list_updated(LinphoneCore *lc) {
   NSData *jsonData = [NSJSONSerialization dataWithJSONObject:loginBody options:0 error:&jsonError];
   loginRequest.HTTPBody = jsonData;
 
-  NSLog(@"[CansConnect] V3 Login Request: URL=%@ Body=%@", loginUrlString, [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
+#if DEBUG
+  // Debug builds only: the user@domain identifies the account, so release builds keep it out of the system log.
+  NSLog(@"[CansConnect] V3 Login Request: URL=%@ username=%@", loginUrlString, fullUsername);
+#endif
 
   NSURLSession *session = [NSURLSession sharedSession];
   [[session dataTaskWithRequest:loginRequest
@@ -2115,6 +2125,10 @@ static void linphone_iphone_audio_devices_list_updated(LinphoneCore *lc) {
           [self postCansEventWithState:@"FAIL" payloadDictionary:@{}];
           return;
         }
+
+        // This server accepted the sign-in. forceSetPasswordWithDomainId: (the reset-required
+        // flow below) reads the global key, so it is written before that return.
+        [[NSUserDefaults standardUserDefaults] setObject:apiURL forKey:kCANSApiLoginURL];
 
         NSDictionary *user = responseData[@"user"];
         BOOL passwordResetRequired = [user[@"password_reset_required"] boolValue];
@@ -2186,6 +2200,11 @@ static void linphone_iphone_audio_devices_list_updated(LinphoneCore *lc) {
               [[NSUserDefaults standardUserDefaults]
                   setObject:domainId
                      forKey:[NSString stringWithFormat:@"com.canscloud.domainUUID.%@", sipAddress]];
+              // Same key as the token, letter for letter: checkSessionCansLoginWithCompletion:
+              // finds both in one lookup.
+              [[NSUserDefaults standardUserDefaults]
+                  setObject:apiURL
+                     forKey:[kCANSApiLoginURLKeyPrefix stringByAppendingString:sipAddress]];
               // Always overwritten, so a stale user can't survive a sign-in: a response without
               // a `user` dictionary removes the old one.
               CANSSignInUserStore *signInUserStore = [[CANSSignInUserStore alloc]
@@ -3369,6 +3388,20 @@ static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc,
         signInUserForSipAddress:sipAddress];
 }
 
+- (BOOL)coreHasAccountWithUsername:(NSString *)username domain:(NSString *)domain {
+  if (!theLinphoneCore) return NO;
+  for (const bctbx_list_t *it = linphone_core_get_account_list(theLinphoneCore); it; it = it->next) {
+    const LinphoneAddress *identity =
+        linphone_account_params_get_identity_address(linphone_account_get_params((LinphoneAccount *)it->data));
+    const char *u = identity ? linphone_address_get_username(identity) : NULL;
+    const char *d = identity ? linphone_address_get_domain(identity) : NULL;
+    if (u && d && [username isEqualToString:@(u)] && [domain caseInsensitiveCompare:@(d)] == NSOrderedSame) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
 - (void)removeAccountAll {
   // Main thread, like removeAccountAtIndex: — _accountsPendingRemoval and the Core are main-only.
   void (^work)(void) = ^{
@@ -3383,9 +3416,44 @@ static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc,
       // A host waiting for this removal must still get its settled notification.
       [self postAccountRemovalSettled:identityNS cleared:NO];
     }];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in defaults.dictionaryRepresentation.allKeys) {
+      if ([key hasPrefix:kCANSApiLoginURLKeyPrefix]) [defaults removeObjectForKey:key];
+    }
     if (!theLinphoneCore) return;
     [self chatCleanupAll];
+
+    // Noted before the clear: clear_accounts keeps the auth info, which would leave every
+    // account's credential (HA1, or the plain password of a raw SIP login) in the config.
+    NSMutableArray<NSArray<NSString *> *> *removed = [NSMutableArray array];
+    for (const bctbx_list_t *it = linphone_core_get_account_list(theLinphoneCore); it; it = it->next) {
+      const LinphoneAddress *identity =
+          linphone_account_params_get_identity_address(linphone_account_get_params((LinphoneAccount *)it->data));
+      const char *u = identity ? linphone_address_get_username(identity) : NULL;
+      const char *d = identity ? linphone_address_get_domain(identity) : NULL;
+      if (u && d && strlen(u) > 0 && strlen(d) > 0) {
+        [removed addObject:@[ [NSString stringWithUTF8String:u], [NSString stringWithUTF8String:d] ]];
+      }
+    }
     linphone_core_clear_accounts(theLinphoneCore);
+    if (removed.count == 0) return;
+
+    // After the same grace as removeAccountNow:, so the unregisters' 401 can still be answered.
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAccountRemovalAuthGraceSec * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+          if (!theLinphoneCore) return;
+          for (NSArray<NSString *> *pair in removed) {
+            // Signed in again within the grace: that account needs this auth info to register.
+            if ([self coreHasAccountWithUsername:pair[0] domain:pair[1]]) continue;
+            const LinphoneAuthInfo *ai = linphone_core_find_auth_info(
+                theLinphoneCore, NULL, pair[0].UTF8String, pair[1].UTF8String);
+            if (ai) linphone_core_remove_auth_info(theLinphoneCore, ai);
+          }
+          linphone_config_sync(linphone_core_get_config(theLinphoneCore));
+          NSLog(@"[CansConnect] removeAccountAll: auth info removed for %lu account(s)",
+                (unsigned long)removed.count);
+        });
   };
   if ([NSThread isMainThread]) {
     work();
@@ -3395,6 +3463,25 @@ static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc,
 }
 
 #pragma mark - Chat Callbacks
+
+/// New unique `Documents/ReceivedFiles/<UUID>.<ext>` path for a download; keeps the extension only if it's a known image type (else jpeg).
+static NSString *LMReceivedFilePath(NSString *senderFileName) {
+  static NSSet<NSString *> *allowed;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    allowed = [NSSet setWithArray:@[ @"jpg", @"jpeg", @"png", @"gif", @"heic", @"webp" ]];
+  });
+  NSString *ext = senderFileName.pathExtension.lowercaseString;
+  if (![allowed containsObject:ext]) ext = @"jpeg";
+  NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+  NSString *dir = [docs stringByAppendingPathComponent:@"ReceivedFiles"];
+  [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:nil];
+  NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:ext];
+  return [dir stringByAppendingPathComponent:name];
+}
 
 static void linphone_iphone_message_received(LinphoneCore *lc, LinphoneChatRoom *room, LinphoneChatMessage *message) {
     const LinphoneAddress *dbgPeer = linphone_chat_room_get_peer_address(room);
@@ -3471,14 +3558,11 @@ static void linphone_iphone_message_received(LinphoneCore *lc, LinphoneChatRoom 
                 imagePath = [NSString stringWithFormat:@"file://%s", existingPath];
             } else {
                 // Set a local destination path so Linphone knows where to write the file.
+                // The sender's file name is never part of the path: it could hold "../" or
+                // name a file such as linphonerc_standalone in Documents, and two images with
+                // the same name (or the same second) would overwrite each other.
                 const char *nameC = linphone_content_get_name(content);
-                NSString *fileName = (nameC && strlen(nameC) > 0)
-                    ? [NSString stringWithUTF8String:nameC]
-                    : [NSString stringWithFormat:@"img_%ld.jpeg",
-                       (long)linphone_chat_message_get_time(message)];
-                NSString *docs = NSSearchPathForDirectoriesInDomains(
-                    NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-                NSString *localPath = [docs stringByAppendingPathComponent:fileName];
+                NSString *localPath = LMReceivedFilePath(nameC ? @(nameC) : nil);
                 linphone_content_set_file_path(content, localPath.UTF8String);
 
                 // Attach per-message callbacks and start the download.
@@ -3513,7 +3597,8 @@ static void linphone_iphone_message_received(LinphoneCore *lc, LinphoneChatRoom 
         }
     }
 
-    NSLog(@"[LinphoneManager] message_received: text='%@' isImage=%d", text, isImage);
+    // Never the text itself: it lands in the system log and in any sysdiagnose.
+    NSLog(@"[LinphoneManager] message_received: len=%lu isImage=%d", (unsigned long)text.length, isImage);
 
     if (!isImage && [text length] == 0) {
         NSLog(@"[LinphoneManager] message_received: skipping empty-content message");
@@ -4398,14 +4483,17 @@ static NSString *const kCANSSessionNone = @"NO_SESSION";
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *token = nil;
     NSString *domainId = nil;
+    NSString *apiURL = nil;
     for (NSString *key in keys) {
       token = [defaults stringForKey:[NSString stringWithFormat:@"com.canscloud.accessToken.%@", key]];
       domainId = [defaults stringForKey:[NSString stringWithFormat:@"com.canscloud.domainUUID.%@", key]];
+      apiURL = [defaults stringForKey:[kCANSApiLoginURLKeyPrefix stringByAppendingString:key]];
       if (token.length > 0) break;
     }
     if (token.length == 0 || domainId.length == 0) { finish(kCANSSessionExpired); return; }
 
-    NSString *apiURL = [defaults stringForKey:kCANSApiLoginURL] ?: @"";
+    // An account signed in before the per-account key existed has only the global one.
+    if (apiURL.length == 0) apiURL = [defaults stringForKey:kCANSApiLoginURL] ?: @"";
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@api/v3/%@/sip-credentials", apiURL, domainId]];
     if (apiURL.length == 0 || !url) { finish(kCANSSessionValid); return; }
 

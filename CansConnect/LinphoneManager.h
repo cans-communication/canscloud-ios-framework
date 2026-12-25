@@ -67,6 +67,8 @@ extern NSString *const kLinphoneAccountRemovalSettled;
 - (void)pauseCallAtIndex:(NSInteger)index phoneNumber:(NSString *)phone;
 - (void)startConference;
 - (void)splitConference;
+- (void)splitConferenceWithCompletion:(void (^_Nullable)(BOOL split))completion;
+- (BOOL)areCallsSettled;
 - (void)dtmfKeypad:(NSString *)numberDtmf key:(NSString *)key;
 - (void)applySmartPlaybackGain:(BOOL)isExtension;
 - (void)setPlaybackGain:(NSString *)gain;

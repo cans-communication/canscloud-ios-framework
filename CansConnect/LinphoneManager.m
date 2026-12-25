@@ -61,6 +61,103 @@ static void lm_img_progress(LinphoneChatMessage *msg, LinphoneContent *content, 
 static void linphone_iphone_info_received(LinphoneCore *lc, LinphoneCall *call, const LinphoneInfoMessage *msg);
 static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc, LinphoneChatRoom *room, LinphoneChatRoomState state);
 
+// [SPLIT] TEMP BEGIN - remove before commit (docs/plan-split-call-hang-up.md, step 0)
+static void SplitProbeWrite(NSString *line) {
+  static NSDateFormatter *fmt;
+  static dispatch_queue_t queue;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    fmt = [NSDateFormatter new];
+    fmt.dateFormat = @"HH:mm:ss.SSS";
+    queue = dispatch_queue_create("split.probe", DISPATCH_QUEUE_SERIAL);
+  });
+  NSDate *now = [NSDate date];
+  NSLog(@"[SPLIT] %@", line);
+  dispatch_block_t write = ^{
+    NSString *text = [NSString stringWithFormat:@"%@ pid=%d %@\n", [fmt stringFromDate:now], getpid(), line];
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/split-probe.log"];
+    FILE *f = fopen(path.UTF8String, "a");
+    if (f) { fputs(text.UTF8String, f); fclose(f); }
+  };
+  // Synchronous: the abort under test would lose a queued line.
+  dispatch_sync(queue, write);
+}
+
+static NSString *SplitProbeAutoMode(void) {
+  NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/split-auto"];
+  NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  return [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+// devicectl can't delete a file: at launch, "off" in split-auto removes split-auto itself.
+__attribute__((constructor)) static void SplitProbeCleanUp(void) {
+  if (![SplitProbeAutoMode() isEqualToString:@"off"]) return;
+  [[NSFileManager defaultManager] removeItemAtPath:
+      [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/split-auto"] error:nil];
+}
+
+// Main thread only. "BAD" marks a broken step 0 check.
+static void SplitProbeDump(NSString *tag) {
+  if (!theLinphoneCore) return;
+  LinphoneCall *current = linphone_core_get_current_call(theLinphoneCore);
+  LinphoneConference *conf = linphone_core_get_conference(theLinphoneCore);
+  NSString *confText = @"none";
+  if (conf) {
+    char *cs = linphone_conference_state_to_string(linphone_conference_get_state(conf));
+    confText = [NSString stringWithFormat:@"%s/%d", cs ?: "?", linphone_conference_get_participant_count(conf)];
+    if (cs) bctbx_free(cs);
+  }
+  NSMutableString *out = [NSMutableString stringWithFormat:@"%@ n=%d conf=%@ current=%@", tag,
+                          linphone_core_get_calls_nb(theLinphoneCore), confText, current ? @"yes" : @"NONE"];
+  int running = 0, stale = 0;
+  int i = 0;
+  for (const bctbx_list_t *it = linphone_core_get_calls(theLinphoneCore); it != NULL; it = it->next, i++) {
+    LinphoneCall *call = (LinphoneCall *)it->data;
+    const LinphoneAddress *addr = linphone_call_get_remote_address(call);
+    LinphoneCallState state = linphone_call_get_state(call);
+    BOOL attached = linphone_call_get_conference(call) != NULL;
+    BOOL param = linphone_call_params_get_local_conference_mode(linphone_call_get_params(call));
+    LinphoneCallStats *stats = linphone_call_get_audio_stats(call);
+    float up = stats ? linphone_call_stats_get_upload_bandwidth(stats) : -1;
+    float down = stats ? linphone_call_stats_get_download_bandwidth(stats) : -1;
+    if (stats) linphone_call_stats_unref(stats);
+    if (state == LinphoneCallStateStreamsRunning && !attached) running++;
+    if (param && !attached) stale++;
+    [out appendFormat:@" | #%d %s %s%s attached=%d param=%d up=%.0f down=%.0f mic=%.0f spk=%.0f", i,
+     addr ? (linphone_address_get_username(addr) ?: "?") : "?", linphone_call_state_to_string(state),
+     call == current ? "*" : "", attached, param, up, down,
+     linphone_call_get_record_volume(call), linphone_call_get_play_volume(call)];
+  }
+  if (running > 1) [out appendFormat:@" || BAD running=%d", running];
+  if (stale > 0) [out appendFormat:@" || BAD staleConfParam=%d", stale];
+  SplitProbeWrite(out);
+}
+
+static void SplitProbeFollow(NSString *tag) {
+  SplitProbeDump(tag);
+  for (NSNumber *delay in @[@0.2, @0.5, @1.0, @1.5, @3.0, @5.0, @8.0]) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+      SplitProbeDump([NSString stringWithFormat:@"%@+%.1fs", tag, delay.doubleValue]);
+    });
+  }
+}
+
+// Reports a blocked main thread (a dead button that never reaches native) for 60 s after a split.
+static void SplitProbeWatchMain(void) {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    for (int i = 0; i < 120; i++) {
+      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+      dispatch_async(dispatch_get_main_queue(), ^{ dispatch_semaphore_signal(sem); });
+      if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC))) != 0) {
+        SplitProbeWrite(@"MAIN BLOCKED > 0.5s");
+      }
+      usleep(500000);
+    }
+  });
+}
+// [SPLIT] TEMP END
+
 @interface LinphoneManager () {
   BOOL _echoTesterRunning;
   // Tracks last-known remote camera state to suppress duplicate/spurious events
@@ -93,8 +190,26 @@ static void linphone_iphone_chat_room_state_changed(LinphoneCore *lc, LinphoneCh
   // `username@domain` of accounts removeAccountNow: removed and is waiting on for an unregister
   // result (the auth grace). Main thread only.
   NSMutableSet<NSString *> *_accountsUnregistering;
+  void (^_pendingSplit)(BOOL split);
+  NSUInteger _splitToken;
+  NSUInteger _resumeToken;
 }
 @end
+
+static const NSTimeInterval kCallPollIntervalSec = 0.1;
+static const int kSplitWaitPolls = 50;   // 5 s
+static const int kResumeWaitPolls = 50;  // 5 s
+
+// Runs `check` on the main queue, now and then every 100 ms, until it returns YES or `pollsLeft`
+// runs out; the last run gets timedOut = YES. Never blocks the main thread.
+static void PollOnMain(int pollsLeft, BOOL (^check)(BOOL timedOut)) {
+  BOOL timedOut = pollsLeft <= 0;
+  if (check(timedOut) || timedOut) return;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kCallPollIntervalSec * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+    PollOnMain(pollsLeft - 1, check);
+  });
+}
 
 // Video-dead watchdog constants — mirrors Android L3 (video dead detector) but proactive.
 // Poll every 5s, terminate after 4 consecutive dead ticks = 20s.
@@ -939,6 +1054,9 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   case LinphoneCallConnected:
     return @"Connected";
   case LinphoneCallStreamsRunning:
+  // Still talking while the call is re-negotiated (camera on/off, after a split), like Android.
+  case LinphoneCallUpdating:
+  case LinphoneCallUpdatedByRemote:
     return @"StreamsRunning";
   case LinphoneCallPausing:
     return @"Pause";
@@ -1066,14 +1184,23 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
 
 - (void)hangUp {
   if (!theLinphoneCore) return;
+  SplitProbeFollow(@"HANGUP"); // [SPLIT] TEMP
   // A paused call is never the current call, so with only a held call left (e.g. the
   // added call failed and the first one stayed on hold) hang-up did nothing. Fall back
-  // to the call that's left. Only when it's the sole call: with two calls and no current one,
-  // calls[0] may not be the call on screen.
+  // to the call that's left. With more calls and no current one, end the one that is talking,
+  // and only if there is exactly one: calls[0] may not be the call on screen.
   LinphoneCall *call = linphone_core_get_current_call(theLinphoneCore);
   if (!call && linphone_core_get_calls_nb(theLinphoneCore) == 1) {
     const bctbx_list_t *calls = linphone_core_get_calls(theLinphoneCore);
     if (calls) call = (LinphoneCall *)calls->data;
+  } else if (!call) {
+    int talking = 0;
+    for (const bctbx_list_t *it = linphone_core_get_calls(theLinphoneCore); it != NULL; it = it->next) {
+      if (linphone_call_get_state((LinphoneCall *)it->data) != LinphoneCallStateStreamsRunning) continue;
+      call = (LinphoneCall *)it->data;
+      talking++;
+    }
+    if (talking != 1) call = NULL;
   }
   if (call)
     linphone_call_terminate(call);
@@ -1081,6 +1208,9 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
 
 - (void)hangUpAll {
   if (!theLinphoneCore) return;
+  SplitProbeFollow(@"HANGUP-ALL"); // [SPLIT] TEMP
+  [self finishPendingSplit:NO];
+  _resumeToken++;
   linphone_core_terminate_all_calls(theLinphoneCore);
 }
 
@@ -1089,6 +1219,7 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
 }
 
 - (void)terminateCallAtIndex:(NSInteger)index phoneNumber:(NSString *)phone {
+  SplitProbeFollow([NSString stringWithFormat:@"ROW-HANGUP index=%ld phone=%@", (long)index, phone]); // [SPLIT] TEMP
   const bctbx_list_t *calls = linphone_core_get_calls(theLinphoneCore);
   for (const bctbx_list_t *it = calls; it != NULL; it = it->next) {
     LinphoneCall *call = (LinphoneCall *)it->data;
@@ -1096,13 +1227,16 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
     if (addr &&
         [[NSString stringWithUTF8String:linphone_address_get_username(addr)
                                             ?: ""] isEqualToString:phone]) {
-      linphone_call_terminate(call);
+      LinphoneStatus probeStatus = linphone_call_terminate(call); // [SPLIT] TEMP
+      SplitProbeWrite([NSString stringWithFormat:@"ROW-HANGUP matched, terminate=%d", probeStatus]); // [SPLIT] TEMP
       break;
     }
   }
 }
 
 - (void)resumeCallAtIndex:(NSInteger)index phoneNumber:(NSString *)phone {
+  SplitProbeFollow([NSString stringWithFormat:@"RESUME index=%ld phone=%@", (long)index, phone]); // [SPLIT] TEMP
+  if (!theLinphoneCore) return;
   const bctbx_list_t *calls = linphone_core_get_calls(theLinphoneCore);
   for (const bctbx_list_t *it = calls; it != NULL; it = it->next) {
     LinphoneCall *call = (LinphoneCall *)it->data;
@@ -1110,10 +1244,56 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
     if (addr &&
         [[NSString stringWithUTF8String:linphone_address_get_username(addr)
                                             ?: ""] isEqualToString:phone]) {
-      linphone_call_resume(call);
+      [self resumeCall:call];
       break;
     }
   }
+}
+
+// Linphone's resume only pauses the current, settled call. Right after a split there's no current call,
+// so resuming leaves two calls talking (no audio, or an abort opening the mic twice in ms_au_read_new).
+// So wait for the others to settle, pause any non-current talking call, then resume. Latest request wins.
+- (void)resumeCall:(LinphoneCall *)call {
+  NSUInteger token = ++_resumeToken;
+  linphone_call_ref(call);
+  PollOnMain(kResumeWaitPolls, ^BOOL(BOOL timedOut) {
+    if (self->_resumeToken != token || !theLinphoneCore) {
+      linphone_call_unref(call);
+      return YES;
+    }
+    if ([self freeMicrophoneForCall:call]) {
+      linphone_call_resume(call);
+    } else if (timedOut) {
+      // A held call is better than a crash.
+      NSLog(@"[Conference] resume skipped: another call still uses the microphone");
+      SplitProbeDump(@"RESUME timed out"); // [SPLIT] TEMP
+    } else {
+      return NO;
+    }
+    linphone_call_unref(call);
+    return YES;
+  });
+}
+
+// YES when `call` can be resumed now. Otherwise asks the call in the way to pause, once it has settled.
+- (BOOL)freeMicrophoneForCall:(LinphoneCall *)call {
+  LinphoneCall *current = linphone_core_get_current_call(theLinphoneCore);
+  LinphoneCall *talking = NULL;
+  for (const bctbx_list_t *it = linphone_core_get_calls(theLinphoneCore); it != NULL; it = it->next) {
+    LinphoneCall *other = (LinphoneCall *)it->data;
+    if (other == call || linphone_call_get_conference(other)) continue;
+    LinphoneCallState state = linphone_call_get_state(other);
+    if ([self isChangingState:state]) return NO;
+    if (state == LinphoneCallStateStreamsRunning && other != current) talking = other;
+  }
+  if (!talking) return YES;
+  linphone_call_pause(talking);
+  return NO;
+}
+
+- (BOOL)isChangingState:(LinphoneCallState)state {
+  return state == LinphoneCallStateResuming || state == LinphoneCallStatePausing ||
+         state == LinphoneCallStateUpdating || state == LinphoneCallStateUpdatedByRemote;
 }
 
 - (int)getDurationTime {
@@ -1161,6 +1341,7 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
 // linphone_core_add_to_conference only added the current call, leaving held calls held.
 - (void)startConference {
   if (!theLinphoneCore) return;
+  SplitProbeFollow(@"MERGE"); // [SPLIT] TEMP
   // Only answered calls: a call still ringing or dialing must not be joined
   // into the conference before anyone picks it up.
   bctbx_list_t *calls = NULL;
@@ -1202,34 +1383,136 @@ static void linphone_iphone_popup_password_request(LinphoneCore *lc,
   LinphoneStatus status = linphone_conference_add_participants(conference, calls);
   bctbx_list_free(calls);
   if (status != 0) NSLog(@"[Conference] merge: add_participants failed status=%d", status);
+  // [SPLIT] TEMP BEGIN - with Documents/split-auto saying "on", split right after the merge
+  if ([SplitProbeAutoMode() isEqualToString:@"on"]) {
+    [self splitConferenceWithCompletion:^(BOOL split) {
+      SplitProbeWrite([NSString stringWithFormat:@"AUTO SPLIT completion=%d", split]);
+    }];
+  }
+  // [SPLIT] TEMP END
+}
+
+// NO during call state changes or conference setup (held calls there aren't settled yet).
+- (BOOL)areCallsSettled {
+  if (!theLinphoneCore) return YES;
+  int heldByPeer = 0;
+  for (const bctbx_list_t *it = linphone_core_get_calls(theLinphoneCore); it != NULL; it = it->next) {
+    LinphoneCall *call = (LinphoneCall *)it->data;
+    BOOL inConference = linphone_call_get_conference(call) != NULL;
+    LinphoneCallState state = linphone_call_get_state(call);
+    if ([self isChangingState:state]) return NO;
+    switch (state) {
+    case LinphoneCallStatePausedByRemote:
+      if (inConference && ++heldByPeer > 1) return NO;
+      break;
+    case LinphoneCallStateStreamsRunning:
+    case LinphoneCallStateEnd:
+    case LinphoneCallStateError:
+    case LinphoneCallStateReleased:
+      break;
+    default:
+      if (inConference) return NO;
+      break;
+    }
+  }
+  return YES;
+}
+
+- (void)finishPendingSplit:(BOOL)split {
+  void (^completion)(BOOL) = _pendingSplit;
+  _pendingSplit = nil;
+  if (completion) completion(split);
+}
+
+- (void)splitConference {
+  [self splitConferenceWithCompletion:nil];
 }
 
 // Split back into separate calls, like Android (CansCenter.splitConference): remove every participant
 // (back to one-to-one calls), then end the conference. linphone_core_leave_conference only removed us.
-- (void)splitConference {
-  if (!theLinphoneCore) return;
-  LinphoneConference *conference = linphone_core_get_conference(theLinphoneCore);
-  if (!conference) return;
+// Waits until every call is settled: splitting earlier leaves a call marked as inside the ended
+// conference, and two calls opening the microphone abort the app. Main thread only.
+- (void)splitConferenceWithCompletion:(void (^)(BOOL split))completion {
+  SplitProbeFollow(@"SPLIT"); // [SPLIT] TEMP
+  SplitProbeWatchMain(); // [SPLIT] TEMP
+  LinphoneConference *conference =
+      theLinphoneCore ? linphone_core_get_conference(theLinphoneCore) : NULL;
+  if (!conference || _pendingSplit) {
+    if (completion) completion(NO);
+    return;
+  }
+  // Never nil while waiting: nil means "no split in progress".
+  if (!completion) completion = ^(BOOL split) {};
+  _pendingSplit = [completion copy];
+  NSUInteger token = ++_splitToken;
   // Removing the last participant may destroy the conference; hold it meanwhile.
   linphone_conference_ref(conference);
-  bctbx_list_t *participants = linphone_conference_get_participant_list(conference);
-  for (bctbx_list_t *it = participants; it != NULL; it = it->next) {
-    LinphoneStatus status =
-        linphone_conference_remove_participant_2(conference, (LinphoneParticipant *)it->data);
-    if (status != 0) NSLog(@"[Conference] split: remove participant failed status=%d", status);
+
+  __block int settledChecks = 0;
+  PollOnMain(kSplitWaitPolls, ^BOOL(BOOL timedOut) {
+    BOOL cancelled = self->_splitToken != token || !self->_pendingSplit;
+    if (cancelled || ![self isConferenceLive:conference]) {
+      if (!cancelled) [self finishPendingSplit:NO];
+      linphone_conference_unref(conference);
+      return YES;
+    }
+    // Two in a row: Linphone also queues an update for a call that is already StreamsRunning.
+    settledChecks = [self areCallsSettled] ? settledChecks + 1 : 0;
+    if (settledChecks >= 2) {
+      [self removeParticipantsAndEndConference:conference token:token];
+      return YES;
+    }
+    if (timedOut) {
+      NSLog(@"[Conference] split skipped: calls still changing");
+      SplitProbeDump(@"SPLIT timed out"); // [SPLIT] TEMP
+      [self finishPendingSplit:NO];
+      linphone_conference_unref(conference);
+    }
+    return timedOut;
+  });
+}
+
+- (BOOL)isConferenceLive:(LinphoneConference *)conference {
+  LinphoneConferenceState state = linphone_conference_get_state(conference);
+  return state != LinphoneConferenceStateTerminationPending &&
+         state != LinphoneConferenceStateTerminated &&
+         state != LinphoneConferenceStateDeleted;
+}
+
+// Takes over the caller's ref on `conference`.
+- (void)removeParticipantsAndEndConference:(LinphoneConference *)conference token:(NSUInteger)token {
+  // A call the peer is holding goes last: Linphone skips it unless it's the last one, leaving it
+  // marked as inside the ended conference.
+  bctbx_list_t *calls = NULL;
+  LinphoneCall *heldByPeer = NULL;
+  for (const bctbx_list_t *it = linphone_core_get_calls(theLinphoneCore); it != NULL; it = it->next) {
+    LinphoneCall *call = (LinphoneCall *)it->data;
+    if (linphone_call_get_conference(call) != conference) continue;
+    linphone_call_ref(call);
+    if (linphone_call_get_state(call) == LinphoneCallStatePausedByRemote) {
+      heldByPeer = call;  // areCallsSettled allows only one
+    } else {
+      calls = bctbx_list_append(calls, call);
+    }
   }
-  bctbx_list_free_with_data(participants, (bctbx_list_free_func)linphone_participant_unref);
+  if (heldByPeer) calls = bctbx_list_append(calls, heldByPeer);
+  // The return value is no use: Linphone 5.4.116 reports failure for removals that worked.
+  // Removing the second-to-last call also takes the last one out; skip it then.
+  for (bctbx_list_t *it = calls; it != NULL; it = it->next) {
+    LinphoneCall *call = (LinphoneCall *)it->data;
+    if (linphone_call_get_conference(call) == conference) {
+      linphone_conference_remove_participant_3(conference, call);
+    }
+  }
+  bctbx_list_free_with_data(calls, (bctbx_list_free_func)linphone_call_unref);
+  SplitProbeDump(@"SPLIT removed"); // [SPLIT] TEMP
 
   // Android waits 200 ms before terminating; do it without blocking the main thread.
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
                  dispatch_get_main_queue(), ^{
-    LinphoneConferenceState state = linphone_conference_get_state(conference);
-    if (state != LinphoneConferenceStateTerminationPending &&
-        state != LinphoneConferenceStateTerminated &&
-        state != LinphoneConferenceStateDeleted) {
-      linphone_conference_terminate(conference);
-    }
+    if ([self isConferenceLive:conference]) linphone_conference_terminate(conference);
     linphone_conference_unref(conference);
+    if (self->_splitToken == token) [self finishPendingSplit:YES];
   });
 }
 
@@ -1760,6 +2043,7 @@ static void linphone_iphone_call_state(LinphoneCore *lc, LinphoneCall *call,
                                         LinphoneCallState state,
                                         const char *message) {
   LinphoneManager *manager = [LinphoneManager sharedInstance];
+  SplitProbeDump([NSString stringWithFormat:@"state->%s", linphone_call_state_to_string(state)]); // [SPLIT] TEMP
   NSString *stateStr = [manager convertCallStateToString:state];
   NSString *msgStr = message ? [NSString stringWithUTF8String:message] : @"";
 

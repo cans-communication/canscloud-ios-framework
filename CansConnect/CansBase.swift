@@ -128,6 +128,44 @@ import linphonesw
         }
     }
 
+    /// Blocking hang-up of all calls from `applicationWillTerminate` (iterates the Core, never stops it).
+    /// Skips a lone unanswered incoming call. Returns false if any call isn't Released by `timeout`.
+    @discardableResult
+    @objc public static func terminateAllCallsForAppTermination(timeout: TimeInterval = 3.5) -> Bool {
+        guard let lc = CallManager.instance().lc else { return true }
+        // Kept here, not re-read: a call can leave lc.calls before its BYE is on the wire.
+        let calls = lc.calls
+        let hasCallToEnd = calls.contains { call in
+            switch call.state {
+            case .IncomingReceived, .IncomingEarlyMedia, .PushIncomingReceived, .End, .Error, .Released:
+                return false
+            default:
+                return true
+            }
+        }
+        guard hasCallToEnd else { return true }
+
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            try lc.terminateAllCalls()
+        } catch {
+            NSLog("[CansBase] terminateAllCallsForAppTermination: %@", error.localizedDescription)
+        }
+
+        let minimumWait: TimeInterval = 0.3
+        var elapsed: TimeInterval = 0
+        var allReleased = false
+        while elapsed < timeout && !(allReleased && elapsed >= minimumWait) {
+            lc.iterate()
+            Thread.sleep(forTimeInterval: 0.02)
+            allReleased = calls.allSatisfy { $0.state == .Released }
+            elapsed = ProcessInfo.processInfo.systemUptime - start
+        }
+        NSLog("[CansBase] terminateAllCallsForAppTermination: calls=%d released=%d elapsed=%dms",
+              calls.count, allReleased ? 1 : 0, Int(elapsed * 1000))
+        return allReleased
+    }
+
     /// Hangs up only calls with no CallKit registration — i.e. answered via the direct-SIP
     /// foreground path (no CXProvider report; see AppDelegate's [CALLKIT-SKIPPED] path).
     /// CallKit-backed calls are left untouched, since they're meant to keep running in the
